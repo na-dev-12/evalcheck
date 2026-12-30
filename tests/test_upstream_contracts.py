@@ -681,6 +681,67 @@ class TestUpstreamContracts(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads(p.stdout)["task_clustered_uncertainty"]["pairs_above_t_crit"], 1)
 
+    def test_null_metric_with_standard_error_rejected_in_olmes_and_lighteval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            # 1. OLMES payload without alias/task_name and null metric + numeric standard_error fails closed (exit 2).
+            c1 = d / "olmes_no_id"
+            c1.mkdir()
+            (c1 / "metrics.json").write_text(
+                json.dumps({"tasks": [{"metrics": {"accuracy": None, "accuracy_standard_error": 0.05}}]}),
+                encoding="utf-8",
+            )
+            self.assertEqual(_run_cli("omissions", str(c1)).returncode, 2)
+
+            # 2. OLMES payload with task_name + null accuracy + numeric standard_error fails gate (exit 1).
+            c2 = d / "olmes_null_metric"
+            c2.mkdir()
+            (c2 / "metrics.json").write_text(
+                json.dumps({"tasks": [{"task_name": "t1", "metrics": {"accuracy": None, "accuracy_standard_error": 0.05}}]}),
+                encoding="utf-8",
+            )
+            out2 = audit_path(c2)
+            self.assertFalse(out2["passed"])
+            self.assertEqual(_run_cli("omissions", str(c2)).returncode, 1)
+
+            c3 = d / "olmes_with_primary_and_null_acc"
+            c3.mkdir()
+            (c3 / "metrics.json").write_text(
+                json.dumps({
+                    "tasks": [{
+                        "task_name": "t1",
+                        "metrics": {"primary_score": 0.5, "accuracy": None, "accuracy_standard_error": 0.05},
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(audit_path(c3)["passed"])
+
+            # 3. LightEval slot with null accuracy or only *_standard_error fails closed (exit 1).
+            le_null = d / "results_le_null.json"
+            le_null.write_text(
+                json.dumps({
+                    "config_general": {},
+                    "config_tasks": {"t1|0": {}},
+                    "results": {"t1|0": {"accuracy": None, "accuracy_standard_error": 0.05}},
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(audit_path(le_null)["passed"])
+
+            le_se_only = d / "results_le_se_only.json"
+            le_se_only.write_text(
+                json.dumps({
+                    "config_general": {},
+                    "config_tasks": {"t1|0": {}},
+                    "results": {"t1|0": {"accuracy_standard_error": 0.05}},
+                }),
+                encoding="utf-8",
+            )
+            out_se = audit_path(le_se_only)
+            self.assertFalse(out_se["passed"])
+            self.assertEqual(out_se["reports"][0]["missing"][0]["reason"], "no_numeric_metrics")
+
     def test_olmes_cross_file_reconciliation_lighteval_malformed_container_and_absent_subgroup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)

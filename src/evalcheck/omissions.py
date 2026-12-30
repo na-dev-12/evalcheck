@@ -1047,7 +1047,7 @@ def audit_lighteval_file(path: Path) -> list[dict[str, Any]]:
             if not _is_finite_number(mv):
                 non_finite_metrics.append({"task": tk, "metric": mk, "value": repr(mv)})
                 continue
-            if mk.endswith("_stderr"):
+            if mk.endswith(("_stderr", "_standard_error")):
                 continue
             numeric_found = True
             leaf_finite_metrics.add(mk)
@@ -1061,7 +1061,7 @@ def audit_lighteval_file(path: Path) -> list[dict[str, Any]]:
         if not all_slot:
             missing_tasks.append({"task": "all", "reason": "empty_all_slot"})
         for mk, mv in all_slot.items():
-            if mk.endswith("_stderr"):
+            if mk.endswith(("_stderr", "_standard_error")):
                 if _is_bad_metric_val(mv) or not _is_finite_number(mv):
                     non_finite_metrics.append({"task": "all", "metric": mk, "value": repr(mv)})
                 continue

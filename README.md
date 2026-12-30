@@ -26,6 +26,14 @@ Pure Python standard library (the optional Git archive example script also invok
 
 ## Install
 
+Install directly from GitHub (do not run bare `pip install evalcheck`, as that PyPI name belongs to an unrelated package):
+
+```sh
+pip install "git+https://github.com/na-dev-12/evalcheck.git"
+```
+
+Or from a local checkout:
+
 ```sh
 pip install .
 ```
@@ -162,7 +170,7 @@ Archive 4e5ffe9c [bytes]: 126 runs (124 unique models), 1,222,200 rows (9,700/ru
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-78 unit, brute-force oracle, golden-schema, and upstream-contract tests cover the hero fixture transcript, nested `group_subtasks` (including recursive subgroup verification and cycle detection), binary `[0, 1]` domain checks alongside large-perplexity relative tolerance, upstream-aligned multi-filter sample hash chains, OLMES/LightEval schema contracts (including bidirectional `metrics-all.jsonl`/`metrics.json` reconciliation, directory-name and broken-symlink handling, explicit `|<fewshot>` variant preservation, and root mixed-format detection), IEEE-754 BF16/FP16 output-grid compatibility, binary64 vs exact `Fraction` tie and raw-nat bounds, cross-run Git archive alignment and study-table export, weighted/unweighted leave-`k`-out stability with exact zero-residual checking and `check` weighting binding, rollout telemetry/abstention contracts, and the public CoT adapter.
+79 unit, brute-force oracle, golden-schema, and upstream-contract tests cover the hero fixture transcript, nested `group_subtasks` (including recursive subgroup verification and cycle detection), binary `[0, 1]` domain checks alongside large-perplexity relative tolerance, upstream-aligned multi-filter sample hash chains, OLMES/LightEval schema contracts (including bidirectional `metrics-all.jsonl`/`metrics.json` reconciliation, directory-name and broken-symlink handling, explicit `|<fewshot>` variant preservation, and root mixed-format detection), IEEE-754 BF16/FP16 output-grid compatibility, binary64 vs exact `Fraction` tie and raw-nat bounds, cross-run Git archive alignment and study-table export, weighted/unweighted leave-`k`-out stability with exact zero-residual checking and `check` weighting binding, rollout telemetry/abstention contracts, and the public CoT adapter.
 
 ## License
 
