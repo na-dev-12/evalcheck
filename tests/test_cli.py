@@ -32,7 +32,7 @@ class TestCLI(unittest.TestCase):
     def test_version(self) -> None:
         res = _run_cli("--version")
         self.assertEqual(res.returncode, 0)
-        self.assertIn("evalcheck 0.3.0", res.stdout)
+        self.assertIn("evalcheck 0.3.1", res.stdout)
 
     def test_omissions_exit_code_1_on_incomplete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

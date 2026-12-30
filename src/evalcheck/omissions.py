@@ -15,14 +15,14 @@ Catches:
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 import glob
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Iterator
 
 TOL = 1e-12
 REL_TOL = 1e-11
@@ -115,15 +115,20 @@ def _classify_json_file(p: Path) -> str:
     return "other_json"
 
 
-def _is_olmes_run_dir(d: Path) -> bool:
-    if (d / "metrics-all.jsonl").is_file():
+def _is_result_file(p: Path) -> bool:
+    """Check a glob match. Skip real directories, but fail closed on broken or directory symlinks."""
+    if p.is_file():
         return True
-    for p in d.glob("task-*-metrics.json"):
-        if not p.name.endswith("-verbose-metrics.json"):
-            return True
-    if (d / "metrics.json").is_file() and _classify_json_file(d / "metrics.json") == "olmes":
-        return True
-    return False
+    if p.is_dir() and not p.is_symlink():
+        return False
+    raise ValueError(f"unreadable result file {p}")
+
+
+def _named_result_files(root: Path, name: str) -> Iterator[Path]:
+    # Literal rglob patterns can omit broken links on Python 3.10 and 3.11.
+    for p in root.rglob(f"*{name}"):
+        if p.name == name and _is_result_file(p):
+            yield p
 
 
 def detect_format(path: Path) -> str:
@@ -139,7 +144,7 @@ def detect_format(path: Path) -> str:
     if path.is_file():
         if path.name == "metrics-all.jsonl":
             return "olmes"
-        if path.name.endswith("-metrics.json") and not path.name.endswith("-verbose-metrics.json"):
+        if path.name.startswith("task-") and path.name.endswith("-metrics.json") and not path.name.endswith("-verbose-metrics.json"):
             return "olmes"
         if path.suffix == ".json":
             c = _classify_json_file(path)
@@ -148,13 +153,17 @@ def detect_format(path: Path) -> str:
 
     if path.is_dir():
         found_formats: set[str] = set()
-        if any(path.rglob("metrics-all.jsonl")):
+        if list(_named_result_files(path, "metrics-all.jsonl")):
             found_formats.add("olmes")
-        if any(p for p in path.rglob("task-*-metrics.json") if not p.name.endswith("-verbose-metrics.json")):
+        if [
+            p
+            for p in path.rglob("task-*-metrics.json")
+            if not p.name.endswith("-verbose-metrics.json") and _is_result_file(p)
+        ]:
             found_formats.add("olmes")
 
         for jf in sorted(path.rglob("*.json")):
-            if jf.name.endswith("-verbose-metrics.json"):
+            if jf.name.endswith("-verbose-metrics.json") or not _is_result_file(jf):
                 continue
             c = _classify_json_file(jf)
             if c in ("lm-eval", "lighteval", "olmes"):
@@ -654,10 +663,11 @@ def _audit_single_olmes_target(path: Path, require_predictions: bool = False) ->
         records.append(_parse_json_object(path.read_text(encoding="utf-8-sig")))
     elif path.is_dir():
         jsonl = path / "metrics-all.jsonl"
+        summary_path = path / "metrics.json"
         individual_files = sorted(
-            p for p in path.glob("task-*-metrics.json") if not p.name.endswith("-verbose-metrics.json")
+            p for p in path.glob("task-*-metrics.json") if not p.name.endswith("-verbose-metrics.json") and _is_result_file(p)
         )
-        if jsonl.is_file():
+        if (jsonl.exists() or jsonl.is_symlink()) and _is_result_file(jsonl):
             source_path = jsonl
             for line in jsonl.read_text(encoding="utf-8-sig").splitlines():
                 if line.strip():
@@ -665,9 +675,9 @@ def _audit_single_olmes_target(path: Path, require_predictions: bool = False) ->
         else:
             for mf in individual_files:
                 records.append(_parse_json_object(mf.read_text(encoding="utf-8-sig")))
-            if not records and (path / "metrics.json").is_file():
-                source_path = path / "metrics.json"
-                summary = _parse_json_object((path / "metrics.json").read_text(encoding="utf-8-sig"))
+            if not records and (summary_path.exists() or summary_path.is_symlink()) and _is_result_file(summary_path):
+                source_path = summary_path
+                summary = _parse_json_object(summary_path.read_text(encoding="utf-8-sig"))
                 tasks_list = summary.get("tasks")
                 _need(isinstance(tasks_list, list) and bool(tasks_list), f"invalid or empty 'tasks' list in {source_path}")
                 for idx, item in enumerate(tasks_list):
@@ -685,6 +695,7 @@ def _audit_single_olmes_target(path: Path, require_predictions: bool = False) ->
     non_finite_metrics: list[dict[str, Any]] = []
     instance_mismatches: list[dict[str, Any]] = []
     missing_from_consolidated: list[str] = []
+    summary_issues: dict[str, list[str]] = {}
     consolidated_score_mismatches: list[dict[str, Any]] = []
     scored_values: list[float] = []
     predictions_checked = 0
@@ -731,7 +742,7 @@ def _audit_single_olmes_target(path: Path, require_predictions: bool = False) ->
             rec.get("is_aggregate") is True
             or tc_meta.get("is_aggregate") is True
             or tc_obj.get("task_type") == "aggregate"
-            or isinstance(tc_obj.get("tasks"), list)
+            or (isinstance(tc_obj.get("tasks"), list) and bool(tc_obj.get("tasks")))
         )
         if has_num_inst and (type(num_inst) is not int or num_inst < 0):
             instance_mismatches.append({
@@ -749,7 +760,7 @@ def _audit_single_olmes_target(path: Path, require_predictions: bool = False) ->
 
         pred_candidates: list[Path] = []
         if type(t_idx) is int and t_idx >= 0:
-            idx_cands = sorted(base_dir.glob(f"task-{t_idx:03d}-*-predictions.jsonl"))
+            idx_cands = sorted(p for p in base_dir.glob(f"task-{t_idx:03d}-*-predictions.jsonl") if _is_result_file(p))
             prefix = f"task-{t_idx:03d}-"
             suffix = "-predictions.jsonl"
             pred_candidates = [
@@ -757,9 +768,9 @@ def _audit_single_olmes_target(path: Path, require_predictions: bool = False) ->
                 if p.name[len(prefix) : -len(suffix)] in allowed_name_tokens
             ]
         if not pred_candidates:
-            pred_candidates = sorted(base_dir.glob(f"task-*-{glob.escape(tname)}-predictions.jsonl"))
+            pred_candidates = sorted(p for p in base_dir.glob(f"task-*-{glob.escape(tname)}-predictions.jsonl") if _is_result_file(p))
             if not pred_candidates and safe_name != tname:
-                pred_candidates = sorted(base_dir.glob(f"task-*-{glob.escape(safe_name)}-predictions.jsonl"))
+                pred_candidates = sorted(p for p in base_dir.glob(f"task-*-{glob.escape(safe_name)}-predictions.jsonl") if _is_result_file(p))
 
         if len(pred_candidates) == 1:
             pfile = pred_candidates[0]
@@ -832,17 +843,25 @@ def _audit_single_olmes_target(path: Path, require_predictions: bool = False) ->
             })
 
     # Reconcile all simultaneously present OLMES sources (metrics-all.jsonl, task-*-metrics.json, metrics.json)
-    if source_path.name == "metrics-all.jsonl":
+    uses_consolidated = path.is_dir() and source_path == base_dir / "metrics-all.jsonl"
+    if uses_consolidated:
         for mf in sorted(
-            p for p in base_dir.glob("task-*-metrics.json") if not p.name.endswith("-verbose-metrics.json")
+            p for p in base_dir.glob("task-*-metrics.json") if not p.name.endswith("-verbose-metrics.json") and _is_result_file(p)
         ):
             mrec = _parse_json_object(mf.read_text(encoding="utf-8-sig"))
             m_key = _resolve_olmes_task_id(mrec, mf, 0)
             if m_key not in seen_tasks:
-                missing_from_consolidated.append(m_key)
+                if m_key not in missing_from_consolidated:
+                    missing_from_consolidated.append(m_key)
             else:
                 m_metrics = mrec.get("metrics")
                 raw_ips = m_metrics.get("primary_score") if isinstance(m_metrics, dict) else None
+                if isinstance(m_metrics, dict):
+                    for mk, mv in m_metrics.items():
+                        if mk == "primary_score" and m_key in primary_by_task:
+                            continue
+                        if _is_bad_metric_val(mv):
+                            non_finite_metrics.append({"task": m_key, "metric": mk, "value": repr(mv)})
                 if _is_finite_number(raw_ips):
                     indiv_ps = float(raw_ips)
                     if m_key in primary_by_task and not _close(primary_by_task[m_key], indiv_ps):
@@ -857,26 +876,55 @@ def _audit_single_olmes_target(path: Path, require_predictions: bool = False) ->
                         "consolidated_primary_score": primary_by_task[m_key],
                         "task_file_primary_score": repr(raw_ips),
                     })
-    if path.is_dir() and source_path.name != "metrics.json" and (base_dir / "metrics.json").is_file():
-        if _classify_json_file(base_dir / "metrics.json") == "olmes":
-            sum_obj = _parse_json_object((base_dir / "metrics.json").read_text(encoding="utf-8-sig"))
+    summary_file = base_dir / "metrics.json"
+    if (
+        path.is_dir()
+        and source_path != summary_file
+        and (summary_file.exists() or summary_file.is_symlink())
+        and _is_result_file(summary_file)
+    ):
+        if _classify_json_file(summary_file) == "olmes":
+            sum_obj = _parse_json_object(summary_file.read_text(encoding="utf-8-sig"))
             sum_tasks = sum_obj.get("tasks")
-            if isinstance(sum_tasks, list):
-                for s_idx, srec in enumerate(sum_tasks):
-                    if not isinstance(srec, dict):
-                        continue
-                    s_key = _resolve_olmes_task_id(srec, base_dir / "metrics.json", s_idx)
-                    if s_key not in seen_tasks:
+            _need(isinstance(sum_tasks, list), f"invalid 'tasks' list in {summary_file}")
+            summary_counts: Counter[str] = Counter()
+            for s_idx, srec in enumerate(sum_tasks):
+                _need(isinstance(srec, dict), f"{summary_file}: tasks[{s_idx}] must be a JSON object")
+                s_key = _resolve_olmes_task_id(srec, summary_file, s_idx)
+                summary_counts[s_key] += 1
+                if s_key not in seen_tasks:
+                    if s_key not in missing_from_consolidated:
                         missing_from_consolidated.append(s_key)
-                    else:
-                        s_met = srec.get("metrics")
-                        raw_sps = s_met.get("primary_score") if isinstance(s_met, dict) else None
-                        if _is_finite_number(raw_sps) and s_key in primary_by_task and not _close(primary_by_task[s_key], float(raw_sps)):
+                else:
+                    s_met = srec.get("metrics")
+                    raw_sps = s_met.get("primary_score") if isinstance(s_met, dict) else None
+                    if isinstance(s_met, dict):
+                        for mk, mv in s_met.items():
+                            if mk == "primary_score" and s_key in primary_by_task:
+                                continue
+                            if _is_bad_metric_val(mv):
+                                non_finite_metrics.append({"task": s_key, "metric": mk, "value": repr(mv)})
+                    if _is_finite_number(raw_sps):
+                        if s_key in primary_by_task and not _close(primary_by_task[s_key], float(raw_sps)):
                             consolidated_score_mismatches.append({
                                 "task": s_key,
                                 "consolidated_primary_score": primary_by_task[s_key],
                                 "task_file_primary_score": float(raw_sps),
                             })
+                    elif s_key in primary_by_task:
+                        consolidated_score_mismatches.append({
+                            "task": s_key,
+                            "consolidated_primary_score": primary_by_task[s_key],
+                            "task_file_primary_score": repr(raw_sps),
+                        })
+            duplicates = sorted(k for k, count in summary_counts.items() if count > 1)
+            if duplicates:
+                summary_issues["duplicate_summary_tasks"] = duplicates
+            # OLMES writes the two run-level files from the same task list; an empty summary is never valid.
+            if uses_consolidated or not sum_tasks:
+                missing = sorted(seen_tasks.keys() - summary_counts.keys())
+                if missing:
+                    summary_issues["missing_from_summary"] = missing
 
     duplicate_tasks = [t for t, c in seen_tasks.items() if c > 1]
     issues = bool(
@@ -885,6 +933,7 @@ def _audit_single_olmes_target(path: Path, require_predictions: bool = False) ->
         or instance_mismatches
         or duplicate_tasks
         or missing_from_consolidated
+        or summary_issues
         or consolidated_score_mismatches
     )
     return {
@@ -897,6 +946,7 @@ def _audit_single_olmes_target(path: Path, require_predictions: bool = False) ->
         "predictions_coverage": predictions_checked / len(records),
         "duplicate_tasks": duplicate_tasks,
         "missing_from_consolidated": missing_from_consolidated,
+        **summary_issues,
         "consolidated_score_mismatches": consolidated_score_mismatches,
         "missing_primary": missing_primary,
         "non_finite_metrics": non_finite_metrics,
@@ -912,12 +962,12 @@ def audit_olmes_dir(path: Path, require_predictions: bool = False) -> list[dict[
         return [_audit_single_olmes_target(path, require_predictions=require_predictions)]
 
     run_dirs: set[Path] = set()
-    for p in path.rglob("metrics-all.jsonl"):
+    for p in _named_result_files(path, "metrics-all.jsonl"):
         run_dirs.add(p.parent)
     for p in path.rglob("task-*-metrics.json"):
-        if not p.name.endswith("-verbose-metrics.json"):
+        if not p.name.endswith("-verbose-metrics.json") and _is_result_file(p):
             run_dirs.add(p.parent)
-    for p in path.rglob("metrics.json"):
+    for p in _named_result_files(path, "metrics.json"):
         if _classify_json_file(p) == "olmes":
             run_dirs.add(p.parent)
     _need(bool(run_dirs), f"no OLMES task metric records found in {path}")
@@ -927,7 +977,7 @@ def audit_olmes_dir(path: Path, require_predictions: bool = False) -> list[dict[
 def _lighteval_base_task(task_key: str) -> str:
     """Strip LightEval's trailing `|<num_fewshot>` suffix if present (matches info_loggers.py)."""
     parts = task_key.rsplit("|", 1)
-    if len(parts) == 2 and parts[1].isdigit():
+    if len(parts) == 2 and parts[1].isascii() and parts[1].isdigit():
         return parts[0]
     return task_key
 
@@ -1092,7 +1142,7 @@ def audit_path(
     if fmt == "olmes":
         reports = audit_olmes_dir(path, require_predictions=require_predictions)
     elif fmt == "lighteval":
-        files = [path] if path.is_file() else sorted(path.rglob("*.json"))
+        files = [path] if path.is_file() else sorted(p for p in path.rglob("*.json") if _is_result_file(p))
         for jf in files:
             c = _classify_json_file(jf)
             if c == "lighteval":
@@ -1100,7 +1150,7 @@ def audit_path(
             elif c == "other_json":
                 skipped_other_json.append(str(jf))
     elif fmt == "lm-eval":
-        files = [path] if path.is_file() else sorted(path.rglob("*.json"))
+        files = [path] if path.is_file() else sorted(p for p in path.rglob("*.json") if _is_result_file(p))
         for jf in files:
             c = _classify_json_file(jf)
             if c == "lm-eval":

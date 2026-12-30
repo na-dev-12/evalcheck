@@ -133,6 +133,10 @@ def _cmd_omissions(args: argparse.Namespace) -> int:
                     )
                 if item.get("missing_from_consolidated"):
                     print(f"      omitted from metrics-all.jsonl: {', '.join(item['missing_from_consolidated'])}")
+                if item.get("missing_from_summary"):
+                    print(f"      omitted from metrics.json: {', '.join(item['missing_from_summary'])}")
+                if item.get("duplicate_summary_tasks"):
+                    print(f"      repeated in metrics.json: {', '.join(item['duplicate_summary_tasks'])}")
                 if item.get("consolidated_score_mismatches"):
                     for cm in item["consolidated_score_mismatches"]:
                         tf_val = cm["task_file_primary_score"]
@@ -504,8 +508,8 @@ def _resolve_check_weighting(om_report: dict[str, Any], requested: str | None, d
                 )
             return "equal"
         raise ValueError(
-            "published group aggregates do not share a single supported weighting across runs; "
-            "pass explicit --weighting equal|effective"
+            "published group aggregates do not share a single supported weighting across runs "
+            "(runs disagree between equal_leaf_task and by_effective_rows and cannot be combined in one stability matrix)"
         )
 
     if requested == "equal" and not all_match_equal:

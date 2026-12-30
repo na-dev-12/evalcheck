@@ -1059,7 +1059,7 @@ def audit_lm_eval_git_ties(
                                 )
                             verified_published_task_means += 1
                             all_task_means_by_run[rid][mkey][canon_tkey] = rec_val
-                    if metric_to_lme_key in tslot and isinstance(tslot[metric_to_lme_key], (int, float)):
+                    if metric_to_lme_key in tslot and isinstance(tslot[metric_to_lme_key], (int, float)) and not isinstance(tslot[metric_to_lme_key], bool):
                         published_scored_correct_by_run[rid] += {"raw": t_raw, "char": t_char, "bytes": t_bytes}[metric]
                         published_scored_items_by_run[rid] += t_n
                     else:

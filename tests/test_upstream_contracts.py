@@ -404,6 +404,283 @@ class TestUpstreamContracts(unittest.TestCase):
             )
             self.assertEqual(p_git.returncode, 2)
 
+    def test_olmes_stale_summary_omits_a_consolidated_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            full = [
+                {"task_name": "quiz", "task_config": {"metadata": {"alias": alias}}, "metrics": {"primary_score": score}}
+                for alias, score in (("quiz:easy", 0.75), ("quiz:hard", 0.25))
+            ]
+            (run / "metrics-all.jsonl").write_text("".join(json.dumps(row) + "\n" for row in full), encoding="utf-8")
+            rows = [{"alias": row["task_config"]["metadata"]["alias"], "metrics": row["metrics"]} for row in full]
+            summary = run / "metrics.json"
+
+            self.assertTrue(audit_path(run)["passed"])  # No summary required.
+            summary.write_text(json.dumps({"tasks": rows[::-1]}), encoding="utf-8")
+            clean = audit_path(run)
+            self.assertTrue(clean["passed"])
+            self.assertNotIn("missing_from_summary", clean["reports"][0])
+            self.assertNotIn("duplicate_summary_tasks", clean["reports"][0])
+
+            summary.write_text(json.dumps({"tasks": rows[:1]}), encoding="utf-8")
+            self.assertTrue(audit_path(summary)["passed"])
+            self.assertTrue(audit_path(run / "metrics-all.jsonl")["passed"])
+            detail = _run_cli("omissions", str(run))
+            self.assertEqual(detail.returncode, 1)
+            self.assertIn("omitted from metrics.json: quiz:hard", detail.stdout)
+            for cmd in ("omissions", "check"):
+                output = _run_cli(cmd, str(run), "--json")
+                self.assertEqual(output.returncode, 1, output.stderr)
+                result = json.loads(output.stdout)
+                report = result["omissions"] if cmd == "check" else result
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["reports"][0]["missing_from_summary"], ["quiz:hard"])
+
+            for subset, missing, repeated in [
+                ([], ["quiz:easy", "quiz:hard"], []),
+                (rows[:1] * 2, ["quiz:hard"], ["quiz:easy"]),
+                (rows + rows[1:], [], ["quiz:hard"]),
+            ]:
+                with self.subTest(subset=subset):
+                    summary.write_text(json.dumps({"tasks": subset}), encoding="utf-8")
+                    report = audit_path(run)["reports"][0]
+                    self.assertEqual(report["status"], "incomplete")
+                    self.assertEqual(report.get("missing_from_summary", []), missing)
+                    self.assertEqual(report.get("duplicate_summary_tasks", []), repeated)
+
+            # Missing or null primary_score on an otherwise present summary alias must not silently pass.
+            summary.write_text(
+                json.dumps({"tasks": [rows[0], {"alias": "quiz:hard", "metrics": {"primary_score": None}}]}),
+                encoding="utf-8",
+            )
+            bad_score = _run_cli("omissions", str(run))
+            self.assertEqual(bad_score.returncode, 1)
+            self.assertIn("consolidated score drift: quiz:hard", bad_score.stdout)
+
+            summary.write_text(json.dumps({"tasks": rows + [None]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "must be a JSON object"):
+                audit_path(run)
+
+    def test_olmes_summary_integrity_with_individual_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run"
+            run.mkdir()
+            rows = [{"alias": task, "metrics": {"primary_score": 0.5}} for task in ("a", "b")]
+            for i, row in enumerate(rows):
+                (run / f"task-{i}-metrics.json").write_text(json.dumps(row), encoding="utf-8")
+            summary = run / "metrics.json"
+            summary.write_text(json.dumps({"tasks": rows + rows[1:]}), encoding="utf-8")
+            detail = _run_cli("omissions", tmp)
+            self.assertEqual(detail.returncode, 1)
+            self.assertIn("repeated in metrics.json: b", detail.stdout)
+            check = _run_cli("check", tmp, "--json")
+            self.assertEqual(check.returncode, 1, check.stderr)
+            self.assertEqual(json.loads(check.stdout)["omissions"]["reports"][0]["duplicate_summary_tasks"], ["b"])
+
+            summary.write_text(json.dumps({**rows[0], "tasks": None}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid 'tasks' list"):
+                audit_path(run)
+
+            summary.write_text(json.dumps({"tasks": rows[:1]}), encoding="utf-8")
+            self.assertTrue(audit_path(tmp)["passed"])  # No consolidated file to establish completeness.
+            (run / "metrics-all.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            result = audit_path(tmp)
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["reports"][0]["missing_from_summary"], ["b"])
+
+    def test_olmes_filenames_as_directory_names(self) -> None:
+        for name in ("metrics-all.jsonl", "metrics.json", "task-07-metrics.json"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                run = Path(tmp) / name
+                run.mkdir()
+                rows = [{"alias": task, "metrics": {"primary_score": 0.5}} for task in ("a", "b")]
+                for i, row in enumerate(rows):
+                    (run / f"task-{i}-metrics.json").write_text(json.dumps(row), encoding="utf-8")
+                summary = run / "metrics.json"
+                summary.write_text(json.dumps({"tasks": rows[:1]}), encoding="utf-8")
+                for target in (run, Path(tmp)):
+                    self.assertTrue(audit_path(target)["passed"])  # No consolidated file.
+                summary.write_text(json.dumps({"tasks": rows + [{"alias": "c"}]}), encoding="utf-8")
+                for target in (run, Path(tmp)):
+                    report = audit_path(target)["reports"][0]
+                    self.assertEqual(report["missing_from_consolidated"], ["c"])
+                (run / "metrics-all.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                summary.write_text(json.dumps({"tasks": rows[:1]}), encoding="utf-8")
+                result = audit_path(tmp)
+                self.assertEqual(result["reports"][0]["missing_from_summary"], ["b"])
+
+    def test_broken_result_links_are_not_skipped(self) -> None:
+        row = {"alias": "a", "metrics": {"primary_score": 0.5}}
+        for name in ("metrics.json", "metrics-all.jsonl", "task-0-metrics.json"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                run = Path(tmp)
+                (run / "task-1-metrics.json").write_text(json.dumps(row), encoding="utf-8")
+                target = run / "data"
+                try:
+                    (run / name).symlink_to(target)
+                except (NotImplementedError, OSError):
+                    self.skipTest("creating symlinks is unavailable")
+                with self.assertRaisesRegex(ValueError, "unreadable result file"):
+                    audit_path(run)
+                value = {"tasks": [row]} if name == "metrics.json" else row
+                if name == "task-0-metrics.json":
+                    value = {**row, "alias": "b"}
+                target.write_text(json.dumps(value), encoding="utf-8")
+                self.assertTrue(audit_path(run)["passed"])
+
+    def test_json_directory_is_not_a_result_file(self) -> None:
+        for fmt in ("lm-eval", "lighteval"):
+            with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as tmp:
+                run = Path(tmp) / "metrics.json"
+                run.mkdir()
+                result = run / "results_example.json"
+                if fmt == "lm-eval":
+                    fixture = REPO_ROOT / "examples" / "fixtures" / "lm_eval_omission"
+                    result.write_bytes(next(fixture.glob("results_*.json")).read_bytes())
+                else:
+                    result.write_text(json.dumps({
+                        "config_general": {}, "config_tasks": {"gsm8k|0": {}},
+                        "results": {"gsm8k|0": {"acc": 0.6}, "all": {"acc": 0.6}},
+                    }), encoding="utf-8")
+                self.assertEqual(audit_path(tmp)["reports"], audit_path(result)["reports"])
+
+    def test_stability_and_check_skip_json_directories_and_reject_broken_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for idx, (model, scores) in enumerate([("m1", (0.8, 0.2)), ("m2", (0.4, 0.6))]):
+                sub = root / f"run_{idx}.json"
+                sub.mkdir()
+                (sub / f"results_{idx}.json").write_text(
+                    json.dumps({
+                        "model_name": model,
+                        "group_subtasks": {"g": ["t1", "t2"]},
+                        "results": {
+                            "g": {"acc,none": sum(scores) / 2.0},
+                            "t1": {"acc,none": scores[0]},
+                            "t2": {"acc,none": scores[1]},
+                        },
+                        "configs": {"t1": {"task": "t1"}, "t2": {"task": "t2"}},
+                        "n-samples": {"t1": {"effective": 10}, "t2": {"effective": 10}},
+                    }),
+                    encoding="utf-8",
+                )
+            p_om = _run_cli("omissions", str(root), "--group", "g", "--metric", "acc,none")
+            self.assertEqual(p_om.returncode, 0, p_om.stderr)
+            p_st = _run_cli("stability", str(root), "--group", "g", "--metric", "acc,none", "-k", "1", "--json")
+            self.assertEqual(p_st.returncode, 0, p_st.stderr)
+            self.assertEqual(json.loads(p_st.stdout)["runs"], 2)
+            p_chk = _run_cli("check", str(root), "--group", "g", "--metric", "acc,none", "-k", "1", "--json")
+            self.assertEqual(p_chk.returncode, 0, p_chk.stderr)
+            self.assertEqual(json.loads(p_chk.stdout)["stability"]["status"], "executed")
+
+            # Broken *.json symlink inside lm-eval tree must still fail closed with exit 2.
+            broken = root / "broken.json"
+            try:
+                broken.symlink_to(root / "does_not_exist.json")
+            except (NotImplementedError, OSError):
+                self.skipTest("creating symlinks is unavailable")
+            self.assertEqual(_run_cli("stability", str(root), "--group", "g", "--metric", "acc,none", "-k", "1").returncode, 2)
+            self.assertEqual(_run_cli("check", str(root), "--group", "g", "--metric", "acc,none", "-k", "1").returncode, 2)
+
+    def test_olmes_predictions_dir_broken_link_single_file_empty_and_secondary_nan(self) -> None:
+        from evalcheck.omissions import detect_format
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Single-file metrics-all.jsonl skips cross-file metric reconciliation with sibling task-*-metrics.json.
+            r1 = root / "single_file"
+            r1.mkdir()
+            (r1 / "metrics-all.jsonl").write_text('{"alias":"a","metrics":{"primary_score":0.75}}\n', encoding="utf-8")
+            (r1 / "task-1-metrics.json").write_text('{"alias":"b","metrics":{"primary_score":0.25}}\n', encoding="utf-8")
+            self.assertTrue(audit_path(r1 / "metrics-all.jsonl")["passed"])
+            self.assertFalse(audit_path(r1)["passed"])
+
+            # 2. Empty metrics.json {"tasks": []} alongside task-*-metrics.json must fail (exit 1), never pass.
+            r2 = root / "empty_summary"
+            r2.mkdir()
+            (r2 / "task-0-metrics.json").write_text('{"alias":"a","metrics":{"primary_score":0.75}}\n', encoding="utf-8")
+            (r2 / "metrics.json").write_text('{"tasks":[]}\n', encoding="utf-8")
+            out2 = audit_path(r2)
+            self.assertFalse(out2["passed"])
+            self.assertEqual(out2["reports"][0]["missing_from_summary"], ["a"])
+
+            # 3. Non-finite secondary metric in metrics.json or task-*-metrics.json fails directory audit.
+            r3 = root / "nan_secondary"
+            r3.mkdir()
+            (r3 / "metrics-all.jsonl").write_text(
+                '{"alias":"a","metrics":{"primary_score":0.75,"acc_raw":0.75}}\n', encoding="utf-8"
+            )
+            (r3 / "metrics.json").write_text(
+                '{"tasks":[{"alias":"a","metrics":{"primary_score":0.75,"acc_raw":NaN}}]}\n', encoding="utf-8"
+            )
+            out3 = audit_path(r3)
+            self.assertFalse(out3["passed"])
+            self.assertTrue(any(nf["metric"] == "acc_raw" for nf in out3["reports"][0]["non_finite_metrics"]))
+
+            # 4. Directory named task-000-arc-predictions.jsonl is skipped; broken symlink fails closed.
+            r4 = root / "pred_dir"
+            r4.mkdir()
+            (r4 / "metrics-all.jsonl").write_text(
+                '{"task_name":"arc","task_idx":0,"num_instances":1,"metrics":{"primary_score":0.5}}\n',
+                encoding="utf-8",
+            )
+            (r4 / "task-000-arc-predictions.jsonl").mkdir()
+            self.assertTrue(audit_path(r4)["passed"])
+            self.assertFalse(audit_path(r4, require_predictions=True)["passed"])
+
+            r5 = root / "pred_broken_link"
+            r5.mkdir()
+            (r5 / "metrics-all.jsonl").write_text(
+                '{"task_name":"arc","task_idx":0,"metrics":{"primary_score":0.5}}\n', encoding="utf-8"
+            )
+            try:
+                (r5 / "task-000-arc-predictions.jsonl").symlink_to(r5 / "missing")
+            except (NotImplementedError, OSError):
+                self.skipTest("creating symlinks is unavailable")
+            with self.assertRaisesRegex(ValueError, "unreadable result file"):
+                audit_path(r5)
+
+            # 5. detect_format must not short-circuit past a broken symlink in a subdirectory.
+            r6 = root / "detect_non_short_circuit"
+            r6.mkdir()
+            (r6 / "metrics-all.jsonl").write_text('{"alias":"a","metrics":{"primary_score":0.5}}\n', encoding="utf-8")
+            sub = r6 / "sub"
+            sub.mkdir()
+            (sub / "metrics-all.jsonl").symlink_to(sub / "missing")
+            with self.assertRaisesRegex(ValueError, "unreadable result file"):
+                detect_format(r6)
+
+    def test_stability_hypot_fd_zero_and_subnormal_residual_no_overflow(self) -> None:
+        from fractions import Fraction
+        from evalcheck.stability import analyze_stability
+
+        # 1. fd == 0 with 1e200 and 1e-200 must neither overflow to inf nor underflow to 0.0.
+        big = analyze_stability(["A", "B"], ["t1", "t2"], [[1e200, -1e200], [0.0, 0.0]], k=1)
+        self.assertTrue(json.dumps(big, allow_nan=False))
+        self.assertAlmostEqual(big["task_clustered_uncertainty"]["median_clustered_se_mean"], 1e200, delta=1e195)
+        self.assertAlmostEqual(big["task_clustered_uncertainty"]["median_clustered_se_sum"], 2e200, delta=1e195)
+        tiny = analyze_stability(["A", "B"], ["t1", "t2"], [[1e-200, -1e-200], [0.0, 0.0]], k=1)
+        self.assertGreater(tiny["task_clustered_uncertainty"]["median_clustered_se_mean"], 0.0)
+        self.assertAlmostEqual(tiny["task_clustered_uncertainty"]["median_clustered_se_mean"], 1e-200, delta=1e-205)
+        self.assertAlmostEqual(tiny["task_clustered_uncertainty"]["median_clustered_se_sum"], 2e-200, delta=1e-205)
+
+        # 2. Subnormal binary64 residual with O(1) mean difference must not raise OverflowError.
+        subnorm = analyze_stability(
+            ["A", "B"],
+            ["t1", "t2"],
+            [[Fraction(1), Fraction(1)], [Fraction(0), Fraction(1, 10**330)]],
+            k=1,
+        )
+        self.assertEqual(subnorm["task_clustered_uncertainty"]["pairs_above_t_crit"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "wide.csv"
+            csv_path.write_text("run,t1,t2\nA,1,1\nB,0,1e-330\n", encoding="utf-8")
+            p = _run_cli("stability", str(csv_path), "--layout", "wide", "-k", "1", "--json")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(json.loads(p.stdout)["task_clustered_uncertainty"]["pairs_above_t_crit"], 1)
+
     def test_olmes_cross_file_reconciliation_lighteval_malformed_container_and_absent_subgroup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)

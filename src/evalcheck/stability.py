@@ -34,7 +34,13 @@ from pathlib import Path
 import statistics
 from typing import Any
 
-from evalcheck.omissions import LM_EVAL_BINARY_METRICS, _classify_json_file, _resolve_leaf_tasks, _strict_pairs
+from evalcheck.omissions import (
+    LM_EVAL_BINARY_METRICS,
+    _classify_json_file,
+    _is_result_file,
+    _resolve_leaf_tasks,
+    _strict_pairs,
+)
 
 
 def _betacf(a: float, b: float, x: float) -> float:
@@ -405,6 +411,8 @@ def count_lm_eval_group_runs(directory: Path, group: str) -> int:
     """Count valid lm-eval JSON files in `directory` declaring `group` (fails on malformed JSON)."""
     count = 0
     for jf in sorted(Path(directory).rglob("*.json")):
+        if not _is_result_file(jf):
+            continue
         obj = _strict_load_lm_eval_json(jf)
         if obj is not None and group in obj.get("group_subtasks", {}):
             count += 1
@@ -454,6 +462,8 @@ def load_matrix_from_lm_eval_dir_with_models(
     ref_eff_by_task: dict[str, int] | None = None
 
     for jf in sorted(directory.rglob("*.json")):
+        if not _is_result_file(jf):
+            continue
         obj = _strict_load_lm_eval_json(jf)
         if obj is None:
             continue
@@ -675,8 +685,7 @@ def _compute_pair_flips_fast(
                 else:
                     below_t_pairs += 1
                     diffs_f = [float(Fraction(row_i[t] - row_j[t], scale)) for t in range(n_tasks)]
-                    var_sum_sq = math.fsum(d * d for d in diffs_f)
-                    se_sum = math.sqrt((n_tasks / (n_tasks - 1)) * var_sum_sq)
+                    se_sum = math.sqrt(n_tasks / (n_tasks - 1)) * math.hypot(*diffs_f)
                     clustered_ses_sum.append(se_sum)
                     clustered_ses_mean.append(se_sum / total_weight_float)
                 continue
@@ -706,12 +715,12 @@ def _compute_pair_flips_fast(
                 se_mean = se_sum / total_weight_float
                 clustered_ses_sum.append(se_sum)
                 clustered_ses_mean.append(se_mean)
-                if se_mean == 0.0:
-                    # Extremely tiny non-zero rational residual underflowing binary64 -> scale before hypot
+                if se_mean == 0.0 or not math.isfinite(se_mean) or not math.isfinite(mean_diff):
+                    # Extremely tiny non-zero rational residual underflowing binary64 -> compare in exact Fraction
                     max_abs_int = max(abs(r) for r in resid_ints)
                     scaled_norm = math.hypot(*(r / max_abs_int for r in resid_ints))
-                    t_ratio = float(Fraction(fd, max_abs_int) * w_total_int) / (math.sqrt(n_tasks / (n_tasks - 1)) * scaled_norm)
-                    if t_ratio >= t_crit:
+                    denom = math.sqrt(n_tasks / (n_tasks - 1)) * scaled_norm
+                    if Fraction(fd * w_total_int, max_abs_int) >= Fraction(t_crit) * Fraction(denom):
                         above_t_pairs += 1
                     else:
                         below_t_pairs += 1
@@ -821,8 +830,8 @@ def _compute_pair_flips_fast(
             "zero_variance_nonzero_diff_pairs": zero_var_nonzero_pairs,
             "zero_diff_zero_var_pairs": zero_diff_zero_var_pairs,
             "below_t_crit_pct": round((below_t_pairs / total_pairs) * 100.0, 2),
-            "median_clustered_se_mean": round(float(statistics.median(clustered_ses_mean)), 6),
-            "median_clustered_se_sum": round(float(statistics.median(clustered_ses_sum)), 6),
+            "median_clustered_se_mean": float(statistics.median(clustered_ses_mean)),
+            "median_clustered_se_sum": float(statistics.median(clustered_ses_sum)),
         },
         "potentially_flippable_pairs": len(active_pairs),
         "drops_evaluated": n_drops,

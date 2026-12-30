@@ -183,7 +183,7 @@ def classify_termination(
 
 def _fetch_json(url: str, max_retries: int = 5) -> dict[str, Any]:
     for attempt in range(max_retries):
-        req = urllib.request.Request(url, headers={"User-Agent": "evalcheck-public-cot/0.3.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "evalcheck-public-cot/0.3.1"})
         try:
             with urllib.request.urlopen(req, timeout=45) as resp:
                 return json.loads(resp.read().decode("utf-8"))
