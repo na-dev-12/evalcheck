@@ -1,0 +1,4 @@
+{"prompt_id": "p001", "sample_id": 0, "correct": 1, "finish_reason": "stop", "extracted": "106", "confidence": 0.85, "before_correct": 0, "before_choice": "93", "after_choice": "106"}
+{"prompt_id": "p001", "sample_id": 1, "correct": 0, "finish_reason": "length", "extracted": null, "confidence": 0.55, "before_correct": 0, "before_choice": "93", "after_choice": null}
+{"prompt_id": "p002", "sample_id": 0, "correct": 0, "finish_reason": "stop", "extracted": null, "confidence": 0.70, "before_correct": 1, "before_choice": "23", "after_choice": null}
+{"prompt_id": "p002", "sample_id": 1, "correct": 0, "finish_reason": "stop", "extracted": "19", "confidence": 0.80, "before_correct": 0, "before_choice": "5", "after_choice": "19"}

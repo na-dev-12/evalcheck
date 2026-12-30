@@ -1,0 +1,52 @@
+{
+  "model_name": "demo/example-7b",
+  "git_hash": "fa9330f9",
+  "group_subtasks": {
+    "demo_suite": [
+      "mrl_slk_latn_sari",
+      "mrl_slk_latn",
+      "mrl_eng_latn"
+    ]
+  },
+  "groups": {
+    "demo_suite": {
+      "acc_bytes,none": 0.65
+    }
+  },
+  "results": {
+    "demo_suite": {
+      "acc_bytes,none": 0.65
+    },
+    "mrl_slk_latn_sari": {
+      "acc_bytes,none": 0.60
+    },
+    "mrl_slk_latn": {
+      "alias": " - mrl_slk_latn"
+    },
+    "mrl_eng_latn": {
+      "acc_bytes,none": 0.70
+    }
+  },
+  "configs": {
+    "mrl_slk_latn_sari": {
+      "task": "mrl_slk_latn_sari"
+    },
+    "mrl_slk_latn-1": {
+      "task": "mrl_slk_latn"
+    },
+    "mrl_eng_latn": {
+      "task": "mrl_eng_latn"
+    }
+  },
+  "n-samples": {
+    "mrl_slk_latn_sari": {
+      "effective": 100
+    },
+    "mrl_slk_latn-1": {
+      "effective": 100
+    },
+    "mrl_eng_latn": {
+      "effective": 100
+    }
+  }
+}

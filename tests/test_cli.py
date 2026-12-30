@@ -1,0 +1,152 @@
+"""End-to-end CLI tests for evalcheck v0.3.0 subcommands, flag validation, and CI exit codes."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    # Respect an installed package if importable; only inject src/ for checkout runs
+    try:
+        import evalcheck  # noqa: F401
+    except ImportError:
+        env["PYTHONPATH"] = SRC_DIR + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    return subprocess.run(
+        [sys.executable, "-m", "evalcheck.cli", *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+class TestCLI(unittest.TestCase):
+    def test_version(self) -> None:
+        res = _run_cli("--version")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("evalcheck 0.3.0", res.stdout)
+
+    def test_omissions_exit_code_1_on_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_x.json"
+            p.write_text(
+                json.dumps({
+                    "model_name": "m",
+                    "group_subtasks": {"g": ["a", "b"]},
+                    "results": {"g": {"acc,none": 0.5}, "a": {"acc,none": 0.5}, "b": {"alias": " - b"}},
+                    "configs": {"a": {"task": "a"}, "b-1": {"task": "b"}},
+                    "n-samples": {"a": {"effective": 10}, "b-1": {"effective": 10}},
+                }),
+                encoding="utf-8",
+            )
+            res = _run_cli("omissions", str(p), "--group", "g", "--metric", "acc,none", "--json")
+            self.assertEqual(res.returncode, 1)
+            data = json.loads(res.stdout)
+            self.assertFalse(data["passed"])
+            self.assertEqual(data["reports"][0]["missing"][0]["task"], "b")
+
+    def test_ties_collapse_exit_code_and_paired_flag_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tsv = Path(tmp) / "scores.tsv"
+            tsv.write_text("id\tgold\tA\tB\nr1\tA\t1.0\t1.0\nr2\tB\t2.0\t1.0\n", encoding="utf-8")
+            res = _run_cli("ties", str(tsv), "--fail-on-collapse", "--collapse-threshold", "0.1", "--json")
+            self.assertEqual(res.returncode, 1)
+            data = json.loads(res.stdout)
+            self.assertTrue(data["excessive_ties_detected"])
+            self.assertEqual(data["arithmetic"], "float64")
+
+            # Incompatible flag in --paired mode returns exit 2
+            res_bad = _run_cli("ties", str(tsv), "--paired", "--token-ids", "1,2")
+            self.assertEqual(res_bad.returncode, 2)
+
+    def test_stability_cli_dedupe_and_cauchy_schwarz_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wide = Path(tmp) / "wide.csv"
+            wide.write_text(
+                "model,t1,t2,t3\n"
+                "m1/results_1.json,50,60,55\n"
+                "m1/results_2.json,51,59,55\n"
+                "m2/results_1.json,52,57,55\n",
+                encoding="utf-8",
+            )
+            res_s = _run_cli("stability", str(wide), "--layout", "wide", "-k", "1", "--dedupe", "first", "--json")
+            self.assertEqual(res_s.returncode, 0)
+            st = json.loads(res_s.stdout)
+            self.assertEqual(st["runs"], 2)
+            self.assertEqual(st["unique_models"], 2)
+            self.assertEqual(st["dropped_duplicate_runs"], ["m1/results_2.json"])
+            self.assertEqual(st["reversals"]["max"], 1)
+            self.assertTrue(st["algebraic_bound_clustered_t"]["t_exceeds_crit_impossible"])
+
+    def test_single_run_dir_check_skips_stability_cleanly_and_gates_rollouts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            lme_dir = d / "eval_out"
+            lme_dir.mkdir()
+            (lme_dir / "results_clean.json").write_text(
+                json.dumps({
+                    "model_name": "m",
+                    "group_subtasks": {"g": ["a", "b"]},
+                    "results": {"g": {"acc,none": 0.75}, "a": {"acc,none": 0.5}, "b": {"acc,none": 1.0}},
+                    "configs": {"a": {"task": "a"}, "b": {"task": "b"}},
+                    "n-samples": {"a": {"effective": 10}, "b": {"effective": 10}},
+                }),
+                encoding="utf-8",
+            )
+            roll = d / "rollouts.jsonl"
+            roll.write_text(
+                '{"prompt_id":"p1","correct":0,"finish_reason":"length","extracted":null}\n'
+                '{"prompt_id":"p2","correct":1,"finish_reason":"stop","extracted":"A"}\n',
+                encoding="utf-8",
+            )
+            # Single-run directory check MUST NOT crash with exit 2!
+            r_clean = _run_cli("check", str(lme_dir), "--group", "g", "--metric", "acc,none", "--json")
+            self.assertEqual(r_clean.returncode, 0)
+            comb0 = json.loads(r_clean.stdout)
+            self.assertTrue(comb0["passed"])
+            self.assertEqual(comb0["stability"]["status"], "skipped")
+
+            # Single-run dir + failing rollouts exits 1 cleanly
+            r2 = _run_cli(
+                "check", str(lme_dir), "--group", "g", "--metric", "acc,none",
+                "--rollouts", str(roll), "--max-truncation-rate", "0.10", "--json",
+            )
+            self.assertEqual(r2.returncode, 1)
+            comb = json.loads(r2.stdout)
+            self.assertTrue(comb["omissions"]["passed"])
+            self.assertFalse(comb["rollouts"]["passed"])
+            self.assertFalse(comb["passed"])
+
+            # Rollout threshold without --rollouts exits 2
+            r3 = _run_cli("check", str(lme_dir), "--group", "g", "--metric", "acc,none", "--max-truncation-rate", "0.1")
+            self.assertEqual(r3.returncode, 2)
+
+            # Requiring stability threshold on single-run dir fails closed (exit 1)
+            r4 = _run_cli("check", str(lme_dir), "--group", "g", "--metric", "acc,none", "--max-median-flips", "5", "--json")
+            self.assertEqual(r4.returncode, 1)
+            self.assertFalse(json.loads(r4.stdout)["passed"])
+
+    def test_bad_input_and_nan_flags_return_exit_code_2(self) -> None:
+        res = _run_cli("omissions", "/nonexistent/path/to/results.json")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("evalcheck: error:", res.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            roll = Path(tmp) / "r.jsonl"
+            roll.write_text('{"prompt_id":"p1","correct":1,"finish_reason":"stop"}\n', encoding="utf-8")
+            r_nan = _run_cli("rollout", str(roll), "--max-truncation-rate", "nan")
+            self.assertEqual(r_nan.returncode, 2)
+            r_pct = _run_cli("rollout", str(roll), "--max-truncation-rate", "5")
+            self.assertEqual(r_pct.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

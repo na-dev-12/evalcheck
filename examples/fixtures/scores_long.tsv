@@ -1,0 +1,17 @@
+result	key	bytes
+model_a/results_2026-01-01T00-00-00.json	task_1	54
+model_a/results_2026-01-01T00-00-00.json	task_2	61
+model_a/results_2026-01-01T00-00-00.json	task_3	58
+model_a/results_2026-01-01T00-00-00.json	task_4	62
+model_a/results_2026-01-02T00-00-00.json	task_1	55
+model_a/results_2026-01-02T00-00-00.json	task_2	60
+model_a/results_2026-01-02T00-00-00.json	task_3	58
+model_a/results_2026-01-02T00-00-00.json	task_4	62
+model_b/results_2026-01-01T00-00-00.json	task_1	59
+model_b/results_2026-01-01T00-00-00.json	task_2	57
+model_b/results_2026-01-01T00-00-00.json	task_3	58
+model_b/results_2026-01-01T00-00-00.json	task_4	60
+model_c/results_2026-01-01T00-00-00.json	task_1	48
+model_c/results_2026-01-01T00-00-00.json	task_2	50
+model_c/results_2026-01-01T00-00-00.json	task_3	49
+model_c/results_2026-01-01T00-00-00.json	task_4	47
