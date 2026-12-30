@@ -1,4 +1,4 @@
-"""End-to-end CLI tests for evalcheck v0.3.0 subcommands, flag validation, and CI exit codes."""
+"""End-to-end CLI tests for evalcheck v0.5.0 subcommands, flag validation, and CI exit codes."""
 from __future__ import annotations
 
 import json
@@ -32,7 +32,7 @@ class TestCLI(unittest.TestCase):
     def test_version(self) -> None:
         res = _run_cli("--version")
         self.assertEqual(res.returncode, 0)
-        self.assertIn("evalcheck 0.4.0", res.stdout)
+        self.assertIn("evalcheck 0.5.0", res.stdout)
 
     def test_omissions_exit_code_1_on_incomplete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

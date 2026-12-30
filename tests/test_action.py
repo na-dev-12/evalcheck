@@ -77,6 +77,7 @@ class TestGitHubAction(unittest.TestCase):
         env["RUNNER_TEMP"] = str(runner_tmp)
         for key in (
             "INPUT_TARGET",
+            "INPUT_TARGET_B",
             "INPUT_MODE",
             "INPUT_GROUP",
             "INPUT_METRIC",
@@ -109,6 +110,7 @@ class TestGitHubAction(unittest.TestCase):
         # Required inputs and outputs must be declared
         for inp in (
             "target:",
+            "target-b:",
             "mode:",
             "group:",
             "metric:",
@@ -217,6 +219,96 @@ class TestGitHubAction(unittest.TestCase):
             sum_st = json.loads(out_st["summary"])
             self.assertEqual(sum_st["runs"], 3)
             self.assertEqual(sum_st["unique_models"], 3)
+
+    def test_action_compare_mode_and_target_b_injection_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # Clean compare run (exit 0)
+            proc0, out0, md0 = self._run_action_step(
+                {
+                    "INPUT_TARGET": "examples/fixtures/rollouts_compare_a.jsonl",
+                    "INPUT_TARGET_B": "examples/fixtures/rollouts_compare_b.jsonl",
+                    "INPUT_MODE": "compare",
+                    "INPUT_EXTRA_ARGS": "--group-field subject",
+                },
+                t / "cmp_ok",
+            )
+            self.assertEqual(proc0.returncode, 0, proc0.stderr)
+            self.assertEqual(out0["passed"], "true")
+            self.assertEqual(out0["exit-code"], "0")
+            sum0 = json.loads(out0["summary"])
+            self.assertEqual(sum0["target_b"], "examples/fixtures/rollouts_compare_b.jsonl")
+            self.assertEqual(sum0["matched_pairs"], 6)
+            self.assertAlmostEqual(sum0["churn_rate"], 0.5)
+            self.assertIn("Target B", md0)
+            self.assertIn("PASS", md0)
+
+            # Truncation-increase gate failure in compare mode (exit 1)
+            proc1, out1, md1 = self._run_action_step(
+                {
+                    "INPUT_TARGET": "examples/fixtures/rollouts_compare_a.jsonl",
+                    "INPUT_TARGET_B": "examples/fixtures/rollouts_compare_b.jsonl",
+                    "INPUT_MODE": "compare",
+                    "INPUT_EXTRA_ARGS": "--max-truncation-increase 0.05",
+                },
+                t / "cmp_fail",
+            )
+            self.assertEqual(proc1.returncode, 1)
+            self.assertEqual(out1["passed"], "false")
+            self.assertEqual(out1["exit-code"], "1")
+            self.assertIn("FAIL", md1)
+
+            # Shell injection & flag-injection payloads in target-b and missing/stray target-b fail closed (exit 2)
+            marker = t / "pwned_compare"
+            bad_cases = [
+                {
+                    "INPUT_TARGET": "examples/fixtures/rollouts_compare_a.jsonl",
+                    "INPUT_TARGET_B": f"$(touch {marker})",
+                    "INPUT_MODE": "compare",
+                },
+                {
+                    "INPUT_TARGET": "examples/fixtures/rollouts_compare_a.jsonl",
+                    "INPUT_TARGET_B": f"examples/fixtures/rollouts_compare_b.jsonl; touch {marker}",
+                    "INPUT_MODE": "compare",
+                },
+                {
+                    "INPUT_TARGET": "examples/fixtures/rollouts_compare_a.jsonl",
+                    "INPUT_TARGET_B": f"`touch {marker}`",
+                    "INPUT_MODE": "compare",
+                },
+                {
+                    "INPUT_TARGET": "examples/fixtures/rollouts_compare_a.jsonl",
+                    "INPUT_TARGET_B": "--fail-on-regression",
+                    "INPUT_MODE": "compare",
+                },
+                {
+                    "INPUT_TARGET": "examples/fixtures/rollouts_compare_a.jsonl",
+                    "INPUT_TARGET_B": "",
+                    "INPUT_MODE": "compare",
+                },
+                {
+                    "INPUT_TARGET": "examples/fixtures/rollouts_compare_a.jsonl",
+                    "INPUT_TARGET_B": "-",
+                    "INPUT_MODE": "compare",
+                },
+                {
+                    "INPUT_TARGET": "examples/fixtures/lm_eval_clean",
+                    "INPUT_TARGET_B": "examples/fixtures/rollouts_compare_b.jsonl",
+                    "INPUT_MODE": "check",
+                },
+                {
+                    "INPUT_TARGET": "examples/fixtures/rollouts_compare_a.jsonl",
+                    "INPUT_TARGET_B": "examples/fixtures/rollouts_compare_b.jsonl",
+                    "INPUT_MODE": "compare",
+                    "INPUT_GROUP": "subject",
+                },
+            ]
+            for idx, inp in enumerate(bad_cases):
+                proc, out, _ = self._run_action_step(inp, t / f"cmp_bad_{idx}")
+                self.assertEqual(proc.returncode, 2, f"compare bad case {idx} expected exit 2, got {proc.returncode}")
+                self.assertEqual(out["passed"], "false")
+                self.assertEqual(out["exit-code"], "2")
+                self.assertFalse(marker.exists(), f"shell injection succeeded on compare case {idx}!")
 
     def test_action_blocks_shell_injection_and_fails_closed_on_bad_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

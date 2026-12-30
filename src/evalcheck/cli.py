@@ -14,6 +14,7 @@ import tempfile
 from typing import Any, Sequence
 
 from evalcheck import __version__
+from evalcheck.compare import compare_rollouts
 from evalcheck.omissions import audit_path
 from evalcheck.rollout import audit_rollouts
 from evalcheck.stability import (
@@ -476,6 +477,145 @@ def _cmd_rollout(args: argparse.Namespace) -> int:
     return 0 if report["passed"] else 1
 
 
+def _cmd_compare(args: argparse.Namespace) -> int:
+    if args.run_a == "-" and args.run_b == "-":
+        raise ValueError("cannot read both run_a and run_b from stdin '-'")
+    if args.tolerance is not None and not args.fail_on_regression:
+        raise ValueError("--tolerance requires --fail-on-regression")
+
+    with (
+        nullcontext(sys.stdin) if args.run_a == "-" else open(args.run_a, encoding="utf-8-sig")
+    ) as sa, (
+        nullcontext(sys.stdin) if args.run_b == "-" else open(args.run_b, encoding="utf-8-sig")
+    ) as sb:
+        report = compare_rollouts(
+            sa,
+            sb,
+            run_a_label=args.run_a,
+            run_b_label=args.run_b,
+            pairing=args.pairing,
+            group_field=args.group_field,
+            top_n=args.top_n,
+            fail_on_coverage_mismatch=args.fail_on_coverage_mismatch,
+            fail_on_regression=args.fail_on_regression,
+            alpha=args.alpha,
+            tolerance=args.tolerance,
+            max_truncation_increase=args.max_truncation_increase,
+            max_parse_fail_increase=args.max_parse_fail_increase,
+        )
+
+    if args.json:
+        _emit_json(report)
+    else:
+        cov = report["coverage"]
+        acc = report["accuracy"]
+        sig = report["significance"]
+        tr = report["transitions"]
+        trunc = report["truncation"]
+        ext = report["extraction"]
+        pd = report["prompt_deltas"]
+
+        pair_word = "pair" if cov["matched_pairs"] == 1 else "pairs"
+        prompt_word = "prompt" if cov["matched_prompts"] == 1 else "prompts"
+        print(
+            f"evalcheck compare [{report['pairing_mode']}]  passed={report['passed']}  "
+            f"matched={cov['matched_pairs']:,} {pair_word} ({cov['matched_prompts']:,} {prompt_word})  "
+            f"coverage_ok={cov['coverage_ok']}"
+        )
+        if acc["delta"] is not None:
+            p_str = f"{sig['p_value']:.4g}" if sig["p_value"] is not None else "n/a"
+            se_str = f"{sig['se']*100:.2f} pp" if sig["se"] is not None else "n/a"
+            ci_str = (
+                f"[{sig['ci_95_low']*100:+.2f}, {sig['ci_95_high']*100:+.2f}] pp"
+                if (sig["ci_95_low"] is not None and sig["ci_95_high"] is not None)
+                else "n/a"
+            )
+            sig_bracket = f"[{sig['method']}: p={p_str}, SE={se_str}, 95% CI={ci_str}]"
+            has_distinct_macro = (
+                acc["macro_prompt_delta"] is not None
+                and abs(acc["macro_prompt_delta"] - acc["delta"]) > 1e-12
+            )
+            if sig.get("estimand") == "macro_prompt_rate" and has_distinct_macro:
+                print(
+                    f"  accuracy (micro): A={acc['run_a']*100:.2f}% -> B={acc['run_b']*100:.2f}% "
+                    f"(delta={acc['delta_pp']:+.2f} pp)"
+                )
+                print(
+                    f"  macro prompt pass-rate: A={acc['macro_prompt_run_a']*100:.2f}% -> "
+                    f"B={acc['macro_prompt_run_b']*100:.2f}% (delta={acc['macro_prompt_delta']*100:+.2f} pp)  {sig_bracket}"
+                )
+            else:
+                print(
+                    f"  accuracy: A={acc['run_a']*100:.2f}% -> B={acc['run_b']*100:.2f}% "
+                    f"(delta={acc['delta_pp']:+.2f} pp)  {sig_bracket}"
+                )
+                if has_distinct_macro:
+                    print(
+                        f"  macro prompt pass-rate: A={acc['macro_prompt_run_a']*100:.2f}% -> "
+                        f"B={acc['macro_prompt_run_b']*100:.2f}% (delta={acc['macro_prompt_delta']*100:+.2f} pp)"
+                    )
+        else:
+            print("  accuracy: n/a (unscored or 0 matched pairs)")
+
+        if "mcnemar" in sig and sig["method"] != "mcnemar_exact":
+            mc = sig["mcnemar"]
+            mc_scope = "unclustered" if report["pairing_mode"] == "prompt_paired" else "rollout-level"
+            print(
+                f"  mcnemar ({mc_scope}, n={mc['n_matched']:,}): repairs={mc['repairs_b']:,}  "
+                f"regressions={mc['regressions_c']:,}  p={mc['p_value']:.4g}  "
+                f"wald_SE={mc['paired_wald_se']*100:.2f} pp"
+            )
+        if "prompt_level" in sig and sig["method"] == "group_clustered_t":
+            pl = sig["prompt_level"]
+            pl_se = f"{pl['paired_se']*100:.2f} pp" if pl["paired_se"] is not None else "n/a"
+            pl_p = f"{pl['p_value']:.4g}" if pl["p_value"] is not None else "n/a"
+            print(f"  prompt-level (prompts={pl['n_prompts']:,}): SE={pl_se}  p={pl_p}")
+        if "clustered" in sig:
+            cl = sig["clustered"]
+            cl_se = f"{cl['cluster_se']*100:.2f} pp" if cl["cluster_se"] is not None else "n/a"
+            cl_p = f"{cl['p_value']:.4g}" if cl["p_value"] is not None else "n/a"
+            de_str = f"{cl['design_effect']:.2f}x" if cl["design_effect"] is not None else "n/a"
+            print(
+                f"  clustered ({cl['group_field']}, groups={cl['n_groups']}): "
+                f"SE={cl_se}  p={cl_p}  design_effect={de_str}"
+            )
+        if tr is not None:
+            print(
+                f"  transitions: both_correct={tr['both_correct']:,}  repairs={tr['repairs']:,}  "
+                f"regressions={tr['regressions']:,}  both_wrong_same={tr['both_wrong_same']:,}  "
+                f"wrong_a_to_wrong_b={tr['wrong_a_to_wrong_b']:,}  both_wrong_unknown={tr['both_wrong_unknown']:,}  "
+                f"net={tr['net_repairs']:+d}  churn={tr['churn_rate']*100:.2f}%"
+            )
+
+        tr_a_s = f"{trunc['run_a']['rate']*100:.2f}%" if trunc["run_a"]["rate"] is not None else "n/a"
+        tr_b_s = f"{trunc['run_b']['rate']*100:.2f}%" if trunc["run_b"]["rate"] is not None else "n/a"
+        tr_d_s = f"{trunc['delta_pp']:+.2f} pp" if trunc["delta_pp"] is not None else "n/a"
+        ex_a_s = f"{ext['run_a']['rate']*100:.2f}%" if ext["run_a"]["rate"] is not None else "n/a"
+        ex_b_s = f"{ext['run_b']['rate']*100:.2f}%" if ext["run_b"]["rate"] is not None else "n/a"
+        ex_d_s = f"{ext['delta_pp']:+.2f} pp" if ext["delta_pp"] is not None else "n/a"
+        print(
+            f"  truncation: A={tr_a_s} -> B={tr_b_s} ({tr_d_s})  "
+            f"parse_failed: A={ex_a_s} -> B={ex_b_s} ({ex_d_s})"
+        )
+        if "tokens" in report:
+            tk = report["tokens"]
+            print(
+                f"  tokens ({tk['field']}): mean A={tk['mean_a']:.1f} -> B={tk['mean_b']:.1f} "
+                f"(delta={tk['delta_mean']:+.1f})"
+            )
+        if pd["top_regressions"]:
+            print(f"  top regressions ({len(pd['top_regressions'])} of {pd['regressed']} regressed prompts):")
+            for item in pd["top_regressions"]:
+                grp = f" [{item['group']}]" if "group" in item else ""
+                print(
+                    f"      {item['prompt_id']}{grp}: A={item['run_a_rate']*100:.1f}% -> "
+                    f"B={item['run_b_rate']*100:.1f}% ({item['delta_pp']:+.1f} pp)"
+                )
+        if report["gate_failures"]:
+            print("  gate failures: " + "; ".join(report["gate_failures"]))
+    return 0 if report["passed"] else 1
+
+
 def _resolve_check_weighting(om_report: dict[str, Any], requested: str | None, directory: Path, group: str, metric: str) -> str:
     """Bind stability weighting in `evalcheck check` to the aggregation rule validated by omissions."""
     lme_reports = [r for r in om_report["reports"] if r.get("format") == "lm-eval"]
@@ -668,11 +808,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="evalcheck",
         description="CI preflight integrity gate for LLM evaluation artifacts (lm-eval, OLMES, LightEval, generative rollouts).",
+        allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_om = sub.add_parser("omissions", help="Check lm-eval (flat or nested), OLMES, or LightEval for silent task omissions.")
+    p_om = sub.add_parser("omissions", help="Check lm-eval (flat or nested), OLMES, or LightEval for silent task omissions.", allow_abbrev=False)
     p_om.add_argument("target", help="Result JSON file or directory of eval results")
     p_om.add_argument("--group", help="Group name (lm-eval)")
     p_om.add_argument("--metric", help="Metric with filter, e.g. acc_bytes,none (lm-eval)")
@@ -684,7 +825,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_om.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_om.set_defaults(func=_cmd_omissions)
 
-    p_ties = sub.add_parser("ties", help="Audit tie-breaking, near-tie margins, and global/per-subject excessive tie rates.")
+    p_ties = sub.add_parser("ties", help="Audit tie-breaking, near-tie margins, and global/per-subject excessive tie rates.", allow_abbrev=False)
     p_ties.add_argument("file", help="TSV file or - for stdin")
     p_ties.add_argument("--paired", action="store_true", help="Treat TSV as paired-run layout/score comparison")
     p_ties.add_argument("--arithmetic", choices=["float64", "exact"], default="float64", help="Comparison arithmetic (default: float64)")
@@ -700,7 +841,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ties.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_ties.set_defaults(func=_cmd_ties)
 
-    p_stab = sub.add_parser("stability", help="Compute exact leave-k-out ranking fragility and paired task-clustered uncertainty.")
+    p_stab = sub.add_parser("stability", help="Compute exact leave-k-out ranking fragility and paired task-clustered uncertainty.", allow_abbrev=False)
     p_stab.add_argument("target", help="Complete long/wide CSV/TSV score table or directory of lm-eval JSONs")
     p_stab.add_argument("--layout", choices=["long", "wide"], default="long", help="Table layout for CSV/TSV")
     p_stab.add_argument("--run-col", default=None, help="Run identifier column")
@@ -719,7 +860,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stab.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_stab.set_defaults(func=_cmd_stability)
 
-    p_roll = sub.add_parser("rollout", help="Fail-closed audit for generative / CoT / verifier JSONL rollout logs.")
+    p_roll = sub.add_parser("rollout", help="Fail-closed audit for generative / CoT / verifier JSONL rollout logs.", allow_abbrev=False)
     p_roll.add_argument("file", help="JSONL rollout file or - for stdin")
     p_roll.add_argument("--expect-k", type=int, help="Require every prompt to have exactly k rollouts")
     p_roll.add_argument("--expected-prompts", type=int, help="Require exact unique prompt count")
@@ -728,8 +869,65 @@ def build_parser() -> argparse.ArgumentParser:
     p_roll.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_roll.set_defaults(func=_cmd_rollout)
 
+    p_cmp = sub.add_parser(
+        "compare",
+        help="Paired baseline-vs-candidate JSONL comparison with exact significance, error-transition churn, and coverage gates.",
+        allow_abbrev=False,
+    )
+    p_cmp.add_argument("run_a", help="Baseline JSONL rollout/prediction file (or - for stdin)")
+    p_cmp.add_argument("run_b", help="Candidate JSONL rollout/prediction file (or - for stdin)")
+    p_cmp.add_argument(
+        "--pairing",
+        choices=["auto", "exact", "prompt"],
+        default="auto",
+        help="Pairing mode: auto (exact sample pairs when available), exact ((prompt_id, sample_id)), or prompt (per-prompt pass rate)",
+    )
+    p_cmp.add_argument("--group-field", help="Optional metadata field for Liang-Zeger cluster-robust SE across groups")
+    p_cmp.add_argument("--top-n", type=int, default=5, help="Max worst per-prompt regressions to report (default: 5)")
+    cov_group = p_cmp.add_mutually_exclusive_group()
+    cov_group.add_argument(
+        "--fail-on-coverage-mismatch",
+        dest="fail_on_coverage_mismatch",
+        action="store_true",
+        default=True,
+        help="Fail (exit 1) if runs differ in evaluated coverage, rollout counts, or duplicate keys (default: enabled)",
+    )
+    cov_group.add_argument(
+        "--no-fail-on-coverage-mismatch",
+        "--allow-coverage-mismatch",
+        dest="fail_on_coverage_mismatch",
+        action="store_false",
+        help="Allow comparing matched intersection when runs differ in coverage",
+    )
+    p_cmp.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="Exit 1 on statistically significant drop (p < --alpha) or drop exceeding --tolerance",
+    )
+    p_cmp.add_argument("--alpha", type=float, default=0.05, help="Two-sided significance level in (0, 1) (default: 0.05)")
+    p_cmp.add_argument(
+        "--tolerance",
+        type=float,
+        default=None,
+        help="Optional max allowed accuracy drop in [0, 1] before failing --fail-on-regression even if not significant",
+    )
+    p_cmp.add_argument(
+        "--max-truncation-increase",
+        type=float,
+        default=None,
+        help="Exit 1 if length-cap truncation rate increases by more than threshold (fails closed on missing telemetry)",
+    )
+    p_cmp.add_argument(
+        "--max-parse-fail-increase",
+        type=float,
+        default=None,
+        help="Exit 1 if parse-failure rate increases by more than threshold (fails closed on missing telemetry)",
+    )
+    p_cmp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_cmp.set_defaults(func=_cmd_compare)
+
     for cmd_name in ("check", "audit"):
-        p_chk = sub.add_parser(cmd_name, help="Unified CI preflight gate (omissions + stability + optional rollouts).")
+        p_chk = sub.add_parser(cmd_name, help="Unified CI preflight gate (omissions + stability + optional rollouts).", allow_abbrev=False)
         p_chk.add_argument("target", help="Result file or directory")
         p_chk.add_argument("--group", help="Group name")
         p_chk.add_argument("--metric", help="Metric key")

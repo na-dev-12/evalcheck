@@ -1,0 +1,6 @@
+{"prompt_id": "q1", "correct": 1, "finish_reason": "stop", "extracted": "42", "total_tokens": 205, "subject": "algebra"}
+{"prompt_id": "q2", "correct": 0, "finish_reason": "length", "extracted": null, "total_tokens": 512, "subject": "algebra"}
+{"prompt_id": "q3", "correct": 1, "finish_reason": "stop", "extracted": "14", "total_tokens": 230, "subject": "algebra"}
+{"prompt_id": "q4", "correct": 0, "finish_reason": "stop", "extracted": "8", "total_tokens": 295, "subject": "geometry"}
+{"prompt_id": "q5", "correct": 0, "finish_reason": "stop", "extracted": "9", "total_tokens": 280, "subject": "geometry"}
+{"prompt_id": "q6", "correct": 1, "finish_reason": "stop", "extracted": "15", "total_tokens": 190, "subject": "geometry"}

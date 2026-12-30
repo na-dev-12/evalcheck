@@ -6,10 +6,14 @@ branding:
 
 inputs:
   target:
-    description: "Path to evaluation result file, directory, TSV/CSV score table, or rollout JSONL file."
+    description: "Path to evaluation result file, directory, TSV/CSV score table, or rollout JSONL file (baseline run_a in compare mode)."
     required: true
+  target-b:
+    description: "Candidate rollout/prediction JSONL file for 'compare' mode (paired against 'target' baseline)."
+    required: false
+    default: ""
   mode:
-    description: "Subcommand to run: check, omissions, ties, stability, or rollout."
+    description: "Subcommand to run: check, omissions, ties, stability, rollout, or compare."
     required: false
     default: "check"
   group:
@@ -106,6 +110,7 @@ runs:
       env:
         EVALCHECK_PYTHON: ${{ steps.install.outputs.venv-python }}
         INPUT_TARGET: ${{ inputs.target }}
+        INPUT_TARGET_B: ${{ inputs.target-b }}
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_GROUP: ${{ inputs.group }}
         INPUT_METRIC: ${{ inputs.metric }}
@@ -126,7 +131,7 @@ runs:
         import sys
         import tempfile
 
-        ALLOWED_MODES = frozenset({"check", "omissions", "ties", "stability", "rollout"})
+        ALLOWED_MODES = frozenset({"check", "omissions", "ties", "stability", "rollout", "compare"})
 
         def _write_github_output(values: dict[str, str]) -> None:
             out_path = os.environ.get("GITHUB_OUTPUT")
@@ -152,9 +157,13 @@ runs:
                 "| Field | Value |",
                 "| --- | --- |",
                 f"| Target | `{_safe_md(target)}` |",
+            ]
+            if summary_obj.get("target_b"):
+                lines.append(f"| Target B | `{_safe_md(summary_obj['target_b'])}` |")
+            lines.extend([
                 f"| Exit code | `{rc}` |",
                 f"| Passed | `{str(passed).lower()}` |",
-            ]
+            ])
             if summary_obj.get("gate_failures"):
                 failures = "; ".join(_safe_md(x) for x in summary_obj["gate_failures"][:10])
                 lines.append(f"| Gate failures | {failures} |")
@@ -167,13 +176,15 @@ runs:
             with open(summary_path, "a", encoding="utf-8") as fh:
                 fh.write("\n".join(lines) + "\n")
 
-        def _compact_summary(mode: str, target: str, rc: int, passed: bool, data: dict) -> dict:
+        def _compact_summary(mode: str, target: str, rc: int, passed: bool, data: dict, target_b: str = "") -> dict:
             out: dict = {
                 "mode": mode,
                 "target": target,
                 "exit_code": rc,
                 "passed": passed,
             }
+            if target_b:
+                out["target_b"] = target_b
             if mode == "omissions":
                 out["format"] = data.get("format")
                 out["total_checks"] = data.get("total_checks")
@@ -215,9 +226,24 @@ runs:
                     rl = data["rollouts"] or {}
                     out["rollouts_passed"] = rl.get("passed")
                 out["gate_failures"] = list(data.get("gate_failures") or [])[:10]
+            elif mode == "compare":
+                cov = data.get("coverage") or {}
+                acc = data.get("accuracy") or {}
+                sig = data.get("significance") or {}
+                tr = data.get("transitions") or {}
+                out["pairing_mode"] = data.get("pairing_mode")
+                out["matched_pairs"] = cov.get("matched_pairs")
+                out["matched_prompts"] = cov.get("matched_prompts")
+                out["coverage_ok"] = cov.get("coverage_ok")
+                out["delta_accuracy"] = acc.get("delta")
+                out["primary_estimand"] = sig.get("estimand")
+                out["primary_delta"] = sig.get("delta")
+                out["p_value"] = sig.get("p_value")
+                out["churn_rate"] = tr.get("churn_rate")
+                out["gate_failures"] = list(data.get("gate_failures") or [])[:10]
             return out
 
-        def _fail_config(mode: str, target: str, message: str) -> None:
+        def _fail_config(mode: str, target: str, message: str, target_b: str = "") -> None:
             print(f"evalcheck action: error: {message}", file=sys.stderr)
             summary_obj = {
                 "mode": mode,
@@ -226,6 +252,8 @@ runs:
                 "passed": False,
                 "error": message,
             }
+            if target_b:
+                summary_obj["target_b"] = target_b
             _write_github_output({
                 "passed": "false",
                 "exit-code": "2",
@@ -236,6 +264,7 @@ runs:
             raise SystemExit(2)
 
         target = os.environ.get("INPUT_TARGET", "").strip()
+        target_b = os.environ.get("INPUT_TARGET_B", "").strip()
         mode = os.environ.get("INPUT_MODE", "check").strip() or "check"
         group = os.environ.get("INPUT_GROUP", "").strip()
         metric = os.environ.get("INPUT_METRIC", "").strip()
@@ -246,22 +275,48 @@ runs:
         extra_raw = os.environ.get("INPUT_EXTRA_ARGS", "").strip()
 
         if mode not in ALLOWED_MODES:
-            _fail_config(mode, target, f"unsupported mode {mode!r}; expected one of {', '.join(sorted(ALLOWED_MODES))}")
+            _fail_config(mode, target, f"unsupported mode {mode!r}; expected one of {', '.join(sorted(ALLOWED_MODES))}", target_b)
         if not target:
-            _fail_config(mode, target, "input 'target' must not be empty")
+            _fail_config(mode, target, "input 'target' must not be empty", target_b)
         if target == "-":
-            _fail_config(mode, target, "stdin target '-' is not supported in the GitHub Action; pass a file or directory path")
+            _fail_config(mode, target, "stdin target '-' is not supported in the GitHub Action; pass a file or directory path", target_b)
+        if mode == "compare":
+            if not target_b:
+                _fail_config(mode, target, "input 'target-b' must not be empty when mode is 'compare'")
+            if target_b == "-":
+                _fail_config(mode, target, "stdin target-b '-' is not supported in the GitHub Action; pass a file path", target_b)
+            bad_cmp_inputs = [
+                name
+                for name, val in (
+                    ("group", group),
+                    ("metric", metric),
+                    ("rollouts", rollouts),
+                    ("expect-k", expect_k),
+                    ("max-truncation-rate", max_trunc),
+                    ("max-parse-fail-rate", max_parse),
+                )
+                if val
+            ]
+            if bad_cmp_inputs:
+                _fail_config(
+                    mode,
+                    target,
+                    f"inputs {', '.join(bad_cmp_inputs)} are not supported when mode is 'compare'; pass compare flags via 'extra-args'",
+                    target_b,
+                )
+        elif target_b:
+            _fail_config(mode, target, "input 'target-b' is only supported when mode is 'compare'", target_b)
 
         extra_tokens: list[str] = []
         if extra_raw:
             try:
                 extra_tokens = shlex.split(extra_raw)
             except ValueError as exc:
-                _fail_config(mode, target, f"invalid extra-args quoting: {exc}")
+                _fail_config(mode, target, f"invalid extra-args quoting: {exc}", target_b)
         if "--" in extra_tokens:
-            _fail_config(mode, target, "extra-args must not contain '--'; pass the target via the 'target' input")
+            _fail_config(mode, target, "extra-args must not contain '--'; pass paths via 'target' (and 'target-b' for compare)", target_b)
         if any(tok in ("-h", "--help") for tok in extra_tokens):
-            _fail_config(mode, target, "extra-args must not contain '-h' or '--help'")
+            _fail_config(mode, target, "extra-args must not contain '-h' or '--help'", target_b)
 
         argv = [sys.executable, "-m", "evalcheck.cli", mode]
         for flag, val in (
@@ -277,7 +332,10 @@ runs:
         argv.extend(extra_tokens)
         if "--json" not in extra_tokens:
             argv.append("--json")
-        argv.extend(["--", target])
+        if mode == "compare":
+            argv.extend(["--", target, target_b])
+        else:
+            argv.extend(["--", target])
 
         proc = subprocess.run(argv, capture_output=True, text=True, check=False)
         if proc.stdout:
@@ -310,7 +368,7 @@ runs:
             passed = rc == 0 and parsed.get("passed") is True
             if rc == 0 and not passed:
                 rc = 2
-            summary_obj = _compact_summary(mode, target, rc, passed, parsed)
+            summary_obj = _compact_summary(mode, target, rc, passed, parsed, target_b)
         else:
             if rc == 0:
                 rc = 2
@@ -326,6 +384,8 @@ runs:
                 "passed": False,
                 "error": err_msg,
             }
+            if target_b:
+                summary_obj["target_b"] = target_b
 
         _write_github_output({
             "passed": "true" if passed else "false",

@@ -48,7 +48,16 @@ def _load_public_cot_module():
 
 class TestAdversarialRegressions(unittest.TestCase):
     def test_top_level_python_api_exports(self) -> None:
-        for name in ("audit_path", "audit_rollouts", "audit_rollouts_file", "analyze_stability", "audit_scored_tsv", "audit_paired_tsv"):
+        for name in (
+            "audit_path",
+            "audit_rollouts",
+            "audit_rollouts_file",
+            "compare_rollouts",
+            "compare_rollouts_files",
+            "analyze_stability",
+            "audit_scored_tsv",
+            "audit_paired_tsv",
+        ):
             self.assertTrue(hasattr(evalcheck, name), f"missing top-level export {name}")
 
     def test_lm_eval_non_unit_metrics_and_nested_missing_or_tampered_child_group(self) -> None:
