@@ -103,6 +103,8 @@ evalcheck check examples/fixtures/lm_eval_omission \
 
 ## Reproducible audits on pinned public Hugging Face archives
 
+Companion Hugging Face dataset: [`nabilbw/llm-eval-quant-regressions`](https://huggingface.co/datasets/nabilbw/llm-eval-quant-regressions) (Apache-2.0; 8 configs, 4,933 rows, 5 synthetic binary fixtures) bundles the structured CoT rollout receipts, Global PIQA omission and leave-2-out sensitivity tables, and paired `quantcheck` regression artifacts.
+
 ### 1. Public CoT rollout audit: `open-r1/OpenR1-Distill-7B` (`5,840` rollouts)
 
 Reproduce directly from Hugging Face via [`examples/audit_public_cot.py`](examples/audit_public_cot.py) against [`open-r1/details-open-r1_OpenR1-Distill-7B`](https://huggingface.co/datasets/open-r1/details-open-r1_OpenR1-Distill-7B/tree/672f46da1c4a149977e922870e5d33ecd2356c48) (Apache-2.0 model; verifies `HEAD == 672f46da1c4a149977e922870e5d33ecd2356c48` before and after pagination and prints the converted JSONL SHA-256).
