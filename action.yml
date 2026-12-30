@@ -1,0 +1,338 @@
+name: "evalcheck"
+description: "Zero-dependency CI preflight gate for LLM evaluation artifacts"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target:
+    description: "Path to evaluation result file, directory, TSV/CSV score table, or rollout JSONL file."
+    required: true
+  mode:
+    description: "Subcommand to run: check, omissions, ties, stability, or rollout."
+    required: false
+    default: "check"
+  group:
+    description: "Evaluation group name (lm-eval omissions, stability, or check)."
+    required: false
+    default: ""
+  metric:
+    description: "Metric key, e.g. acc_bytes,none (lm-eval omissions, stability, or check)."
+    required: false
+    default: ""
+  rollouts:
+    description: "Optional generative/CoT rollout JSONL path to gate alongside results (check mode)."
+    required: false
+    default: ""
+  expect-k:
+    description: "Required rollouts per prompt (rollout or check --rollouts)."
+    required: false
+    default: ""
+  max-truncation-rate:
+    description: "Maximum allowed truncation rate in [0, 1] (rollout or check --rollouts)."
+    required: false
+    default: ""
+  max-parse-fail-rate:
+    description: "Maximum allowed parse-failure rate in [0, 1] (rollout or check --rollouts)."
+    required: false
+    default: ""
+  python-version:
+    description: "Python version to set up (>=3.10). Set empty string to use the runner's existing Python."
+    required: false
+    default: "3.12"
+  extra-args:
+    description: "Additional CLI flags parsed with shlex.split (never evaluated by a shell)."
+    required: false
+    default: ""
+
+outputs:
+  passed:
+    description: "'true' if evalcheck exited 0 with a passing JSON report, otherwise 'false'."
+    value: ${{ steps.run.outputs.passed }}
+  exit-code:
+    description: "Exit code from evalcheck (0 pass, 1 gate failure, 2 malformed input or invalid arguments)."
+    value: ${{ steps.run.outputs.exit-code }}
+  report-json:
+    description: "Path to the full JSON report file written during the run (empty if no JSON was emitted)."
+    value: ${{ steps.run.outputs.report-json }}
+  summary:
+    description: "Compact single-line JSON summary of the evalcheck run."
+    value: ${{ steps.run.outputs.summary }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      if: inputs.python-version != ''
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install evalcheck from action checkout
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" 2>/dev/null; then
+          PY_BIN="python"
+        elif command -v python3 >/dev/null 2>&1 && python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" 2>/dev/null; then
+          PY_BIN="python3"
+        else
+          echo "evalcheck action: error: Python >= 3.10 is required" >&2
+          exit 2
+        fi
+
+        BASE_TMP="${RUNNER_TEMP:-/tmp}"
+        VENV_DIR="$(mktemp -d "${BASE_TMP%/}/evalcheck-venv.XXXXXX")"
+        "$PY_BIN" -m venv "$VENV_DIR"
+        if [ -x "$VENV_DIR/bin/python" ]; then
+          VENV_PY="$VENV_DIR/bin/python"
+        else
+          VENV_PY="$VENV_DIR/Scripts/python.exe"
+        fi
+        "$VENV_PY" -m pip install --disable-pip-version-check --no-deps "$GITHUB_ACTION_PATH"
+        "$VENV_PY" - "$VENV_PY" <<'PY'
+        import os, secrets, sys
+        out_path = os.environ.get("GITHUB_OUTPUT")
+        if out_path:
+            delim = f"EVALCHECK_EOF_{secrets.token_hex(16)}"
+            with open(out_path, "a", encoding="utf-8") as fh:
+                fh.write(f"venv-python<<{delim}\n{sys.argv[1]}\n{delim}\n")
+        PY
+
+    - name: Run evalcheck
+      id: run
+      shell: bash
+      env:
+        EVALCHECK_PYTHON: ${{ steps.install.outputs.venv-python }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_GROUP: ${{ inputs.group }}
+        INPUT_METRIC: ${{ inputs.metric }}
+        INPUT_ROLLOUTS: ${{ inputs.rollouts }}
+        INPUT_EXPECT_K: ${{ inputs.expect-k }}
+        INPUT_MAX_TRUNCATION_RATE: ${{ inputs.max-truncation-rate }}
+        INPUT_MAX_PARSE_FAIL_RATE: ${{ inputs.max-parse-fail-rate }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+      run: |
+        set -euo pipefail
+        "$EVALCHECK_PYTHON" - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+        import secrets
+        import shlex
+        import subprocess
+        import sys
+        import tempfile
+
+        ALLOWED_MODES = frozenset({"check", "omissions", "ties", "stability", "rollout"})
+
+        def _write_github_output(values: dict[str, str]) -> None:
+            out_path = os.environ.get("GITHUB_OUTPUT")
+            if not out_path:
+                return
+            with open(out_path, "a", encoding="utf-8") as fh:
+                for key, val in values.items():
+                    delim = f"EVALCHECK_EOF_{secrets.token_hex(16)}"
+                    fh.write(f"{key}<<{delim}\n{val}\n{delim}\n")
+
+        def _safe_md(text: str) -> str:
+            cleaned = " ".join(str(text).replace("\r", " ").replace("\n", " ").split())
+            return cleaned.replace("|", "\\|").replace("`", "'")
+
+        def _write_step_summary(mode: str, target: str, rc: int, passed: bool, summary_obj: dict) -> None:
+            summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+            if not summary_path:
+                return
+            status = "PASS" if passed else ("FAIL" if rc == 1 else "ERROR")
+            lines = [
+                f"### evalcheck (`{_safe_md(mode)}`) — {status}",
+                "",
+                "| Field | Value |",
+                "| --- | --- |",
+                f"| Target | `{_safe_md(target)}` |",
+                f"| Exit code | `{rc}` |",
+                f"| Passed | `{str(passed).lower()}` |",
+            ]
+            if summary_obj.get("gate_failures"):
+                failures = "; ".join(_safe_md(x) for x in summary_obj["gate_failures"][:10])
+                lines.append(f"| Gate failures | {failures} |")
+            elif summary_obj.get("issues"):
+                issues = "; ".join(_safe_md(x) for x in summary_obj["issues"][:10])
+                lines.append(f"| Issues | {issues} |")
+            elif summary_obj.get("error"):
+                lines.append(f"| Error | `{_safe_md(summary_obj['error'])}` |")
+            lines.append("")
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+
+        def _compact_summary(mode: str, target: str, rc: int, passed: bool, data: dict) -> dict:
+            out: dict = {
+                "mode": mode,
+                "target": target,
+                "exit_code": rc,
+                "passed": passed,
+            }
+            if mode == "omissions":
+                out["format"] = data.get("format")
+                out["total_checks"] = data.get("total_checks")
+                out["summary"] = data.get("summary")
+            elif mode == "rollout":
+                out["total_rollouts"] = data.get("total_rollouts")
+                out["unique_prompts"] = data.get("unique_prompts")
+                tr = data.get("truncation") or {}
+                ex = data.get("extraction") or {}
+                out["truncation_rate"] = tr.get("rate")
+                out["parse_fail_rate"] = ex.get("parse_fail_rate")
+                out["issues"] = list(data.get("issues") or [])[:10]
+            elif mode == "stability":
+                rev = data.get("reversals") or {}
+                out["runs"] = data.get("runs")
+                out["unique_models"] = data.get("unique_models")
+                out["tasks"] = data.get("tasks")
+                out["k"] = data.get("k")
+                out["median_reversals"] = rev.get("median")
+                out["max_reversals"] = rev.get("max")
+                out["gate_failures"] = list(data.get("gate_failures") or [])[:10]
+            elif mode == "ties":
+                out["tie_mode"] = data.get("mode")
+                out["rows"] = data.get("rows")
+                if "tied_rows" in data:
+                    out["tied_rows"] = data.get("tied_rows")
+                    out["tie_rate"] = data.get("tie_rate")
+                out["gate_failures"] = list(data.get("gate_failures") or [])[:10]
+            elif mode == "check":
+                om = data.get("omissions") or {}
+                out["omissions_passed"] = om.get("passed")
+                out["omissions_summary"] = om.get("summary")
+                if "stability" in data:
+                    st = data["stability"] or {}
+                    out["stability_status"] = st.get("status")
+                    if "passed" in st:
+                        out["stability_passed"] = st.get("passed")
+                if "rollouts" in data:
+                    rl = data["rollouts"] or {}
+                    out["rollouts_passed"] = rl.get("passed")
+                out["gate_failures"] = list(data.get("gate_failures") or [])[:10]
+            return out
+
+        def _fail_config(mode: str, target: str, message: str) -> None:
+            print(f"evalcheck action: error: {message}", file=sys.stderr)
+            summary_obj = {
+                "mode": mode,
+                "target": target,
+                "exit_code": 2,
+                "passed": False,
+                "error": message,
+            }
+            _write_github_output({
+                "passed": "false",
+                "exit-code": "2",
+                "report-json": "",
+                "summary": json.dumps(summary_obj, separators=(",", ":"), ensure_ascii=True),
+            })
+            _write_step_summary(mode or "unknown", target or "(empty)", 2, False, summary_obj)
+            raise SystemExit(2)
+
+        target = os.environ.get("INPUT_TARGET", "").strip()
+        mode = os.environ.get("INPUT_MODE", "check").strip() or "check"
+        group = os.environ.get("INPUT_GROUP", "").strip()
+        metric = os.environ.get("INPUT_METRIC", "").strip()
+        rollouts = os.environ.get("INPUT_ROLLOUTS", "").strip()
+        expect_k = os.environ.get("INPUT_EXPECT_K", "").strip()
+        max_trunc = os.environ.get("INPUT_MAX_TRUNCATION_RATE", "").strip()
+        max_parse = os.environ.get("INPUT_MAX_PARSE_FAIL_RATE", "").strip()
+        extra_raw = os.environ.get("INPUT_EXTRA_ARGS", "").strip()
+
+        if mode not in ALLOWED_MODES:
+            _fail_config(mode, target, f"unsupported mode {mode!r}; expected one of {', '.join(sorted(ALLOWED_MODES))}")
+        if not target:
+            _fail_config(mode, target, "input 'target' must not be empty")
+        if target == "-":
+            _fail_config(mode, target, "stdin target '-' is not supported in the GitHub Action; pass a file or directory path")
+
+        extra_tokens: list[str] = []
+        if extra_raw:
+            try:
+                extra_tokens = shlex.split(extra_raw)
+            except ValueError as exc:
+                _fail_config(mode, target, f"invalid extra-args quoting: {exc}")
+        if "--" in extra_tokens:
+            _fail_config(mode, target, "extra-args must not contain '--'; pass the target via the 'target' input")
+        if any(tok in ("-h", "--help") for tok in extra_tokens):
+            _fail_config(mode, target, "extra-args must not contain '-h' or '--help'")
+
+        argv = [sys.executable, "-m", "evalcheck.cli", mode]
+        for flag, val in (
+            ("--group", group),
+            ("--metric", metric),
+            ("--rollouts", rollouts),
+            ("--expect-k", expect_k),
+            ("--max-truncation-rate", max_trunc),
+            ("--max-parse-fail-rate", max_parse),
+        ):
+            if val:
+                argv.append(f"{flag}={val}")
+        argv.extend(extra_tokens)
+        if "--json" not in extra_tokens:
+            argv.append("--json")
+        argv.extend(["--", target])
+
+        proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+            if not proc.stdout.endswith("\n"):
+                sys.stdout.write("\n")
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+            if not proc.stderr.endswith("\n"):
+                sys.stderr.write("\n")
+
+        rc = int(proc.returncode)
+        parsed = None
+        if proc.stdout.strip():
+            try:
+                candidate = json.loads(proc.stdout)
+                if isinstance(candidate, dict):
+                    parsed = candidate
+            except json.JSONDecodeError:
+                parsed = None
+
+        report_path = ""
+        if parsed is not None:
+            base_tmp = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+            base_tmp.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix="evalcheck-report-", suffix=".json", dir=base_tmp)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                fh.write(json.dumps(parsed, indent=2, ensure_ascii=True, allow_nan=False) + "\n")
+            report_path = tmp_name
+            passed = rc == 0 and parsed.get("passed") is True
+            if rc == 0 and not passed:
+                rc = 2
+            summary_obj = _compact_summary(mode, target, rc, passed, parsed)
+        else:
+            if rc == 0:
+                rc = 2
+                err_msg = "evalcheck exited 0 without emitting a JSON object"
+                print(f"evalcheck action: error: {err_msg}", file=sys.stderr)
+            else:
+                err_msg = proc.stderr.strip()[:500] or f"evalcheck exited with code {rc}"
+            passed = False
+            summary_obj = {
+                "mode": mode,
+                "target": target,
+                "exit_code": rc,
+                "passed": False,
+                "error": err_msg,
+            }
+
+        _write_github_output({
+            "passed": "true" if passed else "false",
+            "exit-code": str(rc),
+            "report-json": report_path,
+            "summary": json.dumps(summary_obj, separators=(",", ":"), ensure_ascii=True),
+        })
+        _write_step_summary(mode, target, rc, passed, summary_obj)
+        raise SystemExit(rc)
+        PY

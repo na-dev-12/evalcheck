@@ -209,7 +209,126 @@ class TestV03Features(unittest.TestCase):
         self.assertEqual(meta["boxed_anywhere_correct"], 2)
         self.assertEqual(meta["bare_boxed_correct"], 1)
         self.assertEqual(meta["candidate_p50_cross_think_matches"], 1)
+        self.assertEqual(meta["max_total_tokens"], 32768)
         self.assertEqual(meta["truncated_count"], 1)
+
+    def test_public_cot_per_prompt_swing_breakdown_and_row18_separation(self) -> None:
+        mod = _load_public_cot_module()
+        # Construct synthetic prompt_metas mirroring Row 18 (+46, 57/64 vs 11/64, max_total_tokens=15327, cap_hits=0)
+        # alongside cap-hitting prompts and zero-delta prompts to test default top-5 vs --per-prompt.
+        prompt_metas = [
+            {
+                "row_idx": 18,
+                "gold": "106",
+                "k": 64,
+                "lighteval_count_on_grid": 11,
+                "boxed_after_think_correct": 57,
+                "max_total_tokens": 15327,
+                "truncated_count": 0,
+            },
+            {
+                "row_idx": 29,
+                "gold": "293",
+                "k": 64,
+                "lighteval_count_on_grid": 16,
+                "boxed_after_think_correct": 30,
+                "max_total_tokens": 32768,
+                "truncated_count": 1,
+            },
+            {
+                "row_idx": 3,
+                "gold": "19",
+                "k": 64,
+                "lighteval_count_on_grid": 28,
+                "boxed_after_think_correct": 37,
+                "max_total_tokens": 32768,
+                "truncated_count": 2,
+            },
+            {
+                "row_idx": 26,
+                "gold": "149",
+                "k": 64,
+                "lighteval_count_on_grid": 18,
+                "boxed_after_think_correct": 25,
+                "max_total_tokens": 17868,
+                "truncated_count": 0,
+            },
+            {
+                "row_idx": 8,
+                "gold": "510",
+                "k": 64,
+                "lighteval_count_on_grid": 20,
+                "boxed_after_think_correct": 22,
+                "max_total_tokens": 32768,
+                "truncated_count": 1,
+            },
+            {
+                "row_idx": 20,
+                "gold": "82",
+                "k": 64,
+                "lighteval_count_on_grid": 7,
+                "boxed_after_think_correct": 6,
+                "max_total_tokens": 32768,
+                "truncated_count": 2,
+            },
+            {
+                "row_idx": 10,
+                "gold": "500",
+                "k": 64,
+                "lighteval_count_on_grid": 12,
+                "boxed_after_think_correct": 12,
+                "max_total_tokens": 32768,
+                "truncated_count": 6,
+            },
+        ]
+
+        rows = mod.build_per_prompt_breakdown(prompt_metas)
+        self.assertEqual([r["prompt_index"] for r in rows], [3, 8, 10, 18, 20, 26, 29])
+        row18 = next(r for r in rows if r["prompt_index"] == 18)
+        self.assertEqual(row18["gold"], "106")
+        self.assertEqual(row18["archived_correct"], 11)
+        self.assertEqual(row18["clean_correct"], 57)
+        self.assertEqual(row18["delta"], 46)
+        self.assertEqual(row18["max_total_tokens"], 15327)
+        self.assertEqual(row18["cap_hits"], 0)
+
+        # Default top-5 swings table shows top 5 discrepant prompts sorted by |delta| desc
+        top5 = mod.format_per_prompt_table(rows, show_all=False, top_n=5)
+        for col in ("prompt_index", "gold", "archived_correct", "clean_correct", "delta", "max_total_tokens", "cap_hits"):
+            self.assertIn(col, top5)
+        data_lines = [ln for ln in top5.splitlines()[2:] if ln.strip()]
+        self.assertEqual(len(data_lines), 5)
+        # First row is Row 18: 11/64 vs 57/64, +46, 15327, 0
+        self.assertEqual(data_lines[0].split(), ["18", "106", "11/64", "57/64", "+46", "15327", "0"])
+        # Row 20 (delta=-1, 6th swing) and Row 10 (delta=0) are excluded from top-5
+        self.assertNotIn("  20 ", top5)
+        self.assertNotIn(" 500 ", top5)
+
+        # --per-prompt includes all 7 prompts including Row 20 (-1) and Row 10 (+0, cap_hits=6)
+        full = mod.format_per_prompt_table(rows, show_all=True, top_n=5)
+        full_lines = [ln for ln in full.splitlines()[2:] if ln.strip()]
+        self.assertEqual(len(full_lines), 7)
+        self.assertEqual(full_lines[0].split(), ["18", "106", "11/64", "57/64", "+46", "15327", "0"])
+        self.assertEqual(full_lines[-2].split(), ["20", "82", "7/64", "6/64", "-1", "32768", "2"])
+        self.assertEqual(full_lines[-1].split(), ["10", "500", "12/64", "12/64", "+0", "32768", "6"])
+
+        # Unscored split (like math_500): silent by default, populated under --per-prompt
+        unscored = mod.build_per_prompt_breakdown(
+            [
+                {
+                    "row_idx": 4,
+                    "gold": None,
+                    "k": 4,
+                    "lighteval_count_on_grid": 3,
+                    "boxed_after_think_correct": None,
+                    "max_total_tokens": 32768,
+                    "truncated_count": 1,
+                }
+            ]
+        )
+        self.assertEqual(mod.format_per_prompt_table(unscored, show_all=False), "")
+        unscored_full = mod.format_per_prompt_table(unscored, show_all=True)
+        self.assertEqual(unscored_full.splitlines()[2].split(), ["4", "n/a", "3/4", "n/a", "n/a", "32768", "1"])
 
 
 if __name__ == "__main__":

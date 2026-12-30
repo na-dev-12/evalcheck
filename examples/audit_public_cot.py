@@ -46,6 +46,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from evalcheck import __version__
 from evalcheck.rollout import _validate_rate, audit_rollouts
 
 DATASET_ID = "open-r1/details-open-r1_OpenR1-Distill-7B"
@@ -183,7 +184,7 @@ def classify_termination(
 
 def _fetch_json(url: str, max_retries: int = 5) -> dict[str, Any]:
     for attempt in range(max_retries):
-        req = urllib.request.Request(url, headers={"User-Agent": "evalcheck-public-cot/0.3.1"})
+        req = urllib.request.Request(url, headers={"User-Agent": f"evalcheck-public-cot/{__version__}"})
         try:
             with urllib.request.urlopen(req, timeout=45) as resp:
                 return json.loads(resp.read().decode("utf-8"))
@@ -367,6 +368,7 @@ def convert_lighteval_row(
         "delimited_boxed_correct": delim_ok_cnt if integer_gold else None,
         "bare_boxed_correct": bare_ok_cnt if integer_gold else None,
         "candidate_p50_cross_think_matches": candidate_p50_cnt if integer_gold else None,
+        "max_total_tokens": max(r["total_tokens"] for r in records),
         "truncated_count": trunc_cnt,
         "unknown_termination_count": unknown_term_cnt,
         "outcome_partition": {
@@ -378,6 +380,95 @@ def convert_lighteval_row(
         },
     }
     return records, meta
+
+
+def build_per_prompt_breakdown(prompt_metas: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build canonical per-prompt swing and token-cap rows sorted by prompt_index."""
+    rows: list[dict[str, Any]] = []
+    for m in sorted(prompt_metas, key=lambda item: int(item["row_idx"])):
+        archived = int(m["lighteval_count_on_grid"])
+        clean = m["boxed_after_think_correct"]
+        delta = (int(clean) - archived) if clean is not None else None
+        rows.append(
+            {
+                "prompt_index": int(m["row_idx"]),
+                "gold": m["gold"],
+                "k": int(m["k"]),
+                "archived_correct": archived,
+                "clean_correct": int(clean) if clean is not None else None,
+                "delta": delta,
+                "max_total_tokens": int(m["max_total_tokens"]),
+                "cap_hits": int(m["truncated_count"]),
+            }
+        )
+    return rows
+
+
+def format_per_prompt_table(
+    per_prompt: list[dict[str, Any]],
+    *,
+    show_all: bool = False,
+    top_n: int = 5,
+) -> str:
+    """Format a compact fixed-width per-prompt swing and token-cap table."""
+    if not per_prompt:
+        return ""
+    scored = any(r["delta"] is not None for r in per_prompt)
+    if scored:
+        discrepant = [r for r in per_prompt if r["delta"]]
+        if show_all:
+            selected = sorted(per_prompt, key=lambda r: (-abs(int(r["delta"])), int(r["prompt_index"])))
+            header = (
+                f"  Per-prompt breakdown (all {len(per_prompt)} prompts, sorted by |delta| desc; "
+                f"{len(discrepant)} discrepant):"
+            )
+        else:
+            if not discrepant:
+                return "  Top per-prompt swings: none (0 discrepant prompts)"
+            ranked = sorted(discrepant, key=lambda r: (-abs(int(r["delta"])), int(r["prompt_index"])))
+            selected = ranked[: max(1, top_n)]
+            header = (
+                f"  Top {len(selected)} per-prompt swings "
+                f"({len(discrepant)} discrepant / {len(per_prompt)} prompts; pass --per-prompt for all):"
+            )
+    else:
+        if not show_all:
+            return ""
+        selected = sorted(
+            per_prompt,
+            key=lambda r: (-int(r["cap_hits"]), -int(r["max_total_tokens"]), int(r["prompt_index"])),
+        )
+        header = f"  Per-prompt breakdown (all {len(per_prompt)} prompts, unscored, sorted by cap_hits desc):"
+
+    cols = (
+        "prompt_index",
+        "gold",
+        "archived_correct",
+        "clean_correct",
+        "delta",
+        "max_total_tokens",
+        "cap_hits",
+    )
+    rendered_rows: list[tuple[str, ...]] = []
+    for r in selected:
+        k = int(r["k"])
+        rendered_rows.append(
+            (
+                str(r["prompt_index"]),
+                str(r["gold"]) if r["gold"] is not None else "n/a",
+                f"{r['archived_correct']}/{k}",
+                f"{r['clean_correct']}/{k}" if r["clean_correct"] is not None else "n/a",
+                f"{int(r['delta']):+d}" if r["delta"] is not None else "n/a",
+                str(r["max_total_tokens"]),
+                str(r["cap_hits"]),
+            )
+        )
+    widths = [max(len(col), *(len(row[i]) for row in rendered_rows)) for i, col in enumerate(cols)]
+    lines = [header]
+    lines.append("    " + "  ".join(col.rjust(widths[i]) for i, col in enumerate(cols)))
+    for row in rendered_rows:
+        lines.append("    " + "  ".join(row[i].rjust(widths[i]) for i, _ in enumerate(cols)))
+    return "\n".join(lines)
 
 
 def _atomic_write_text(dest: Path, text: str) -> None:
@@ -480,6 +571,8 @@ def run_public_audit(
     if out_jsonl is not None:
         _atomic_write_text(out_jsonl, jsonl_text)
 
+    prompt_metas.sort(key=lambda item: int(item["row_idx"]))
+    per_prompt = build_per_prompt_breakdown(prompt_metas)
     le_mean = sum(m["lighteval_score"] for m in prompt_metas) / len(prompt_metas)
     le_trunc_nonzero = sum(1 for m in prompt_metas if m["lighteval_prompt_truncated_flag"] != 0)
     missing_think_total = sum(m["outcome_partition"]["missing_think_close"] for m in prompt_metas)
@@ -503,6 +596,7 @@ def run_public_audit(
         "missing_think_close_rollouts": missing_think_total,
         "truncated_total_tokens_range": [min(trunc_lens), max(trunc_lens)] if trunc_lens else None,
         "rollout_audit": rollout_report,
+        "per_prompt": per_prompt,
     }
 
     if spec["integer_gold"]:
@@ -524,6 +618,9 @@ def run_public_audit(
                 "gold": m["gold"],
                 "lighteval_count_on_grid": m["lighteval_count_on_grid"],
                 "boxed_after_think_correct": m["boxed_after_think_correct"],
+                "delta": m["boxed_after_think_correct"] - m["lighteval_count_on_grid"],
+                "max_total_tokens": m["max_total_tokens"],
+                "cap_hits": m["truncated_count"],
                 "boxed_anywhere_correct": m["boxed_anywhere_correct"],
                 "bare_boxed_correct": m["bare_boxed_correct"],
                 "candidate_p50_cross_think_matches": m["candidate_p50_cross_think_matches"],
@@ -573,6 +670,11 @@ def main() -> int:
     ap.add_argument("--max-parse-fail-rate", type=float, default=0.05, help="CI parse-failure threshold in [0, 1] (default: 0.05)")
     ap.add_argument("--sleep", type=float, default=1.5, help="Seconds between HF Datasets Server pages")
     ap.add_argument("--allow-unpinned", action="store_true", help="Allow auditing if upstream HEAD differs from PINNED_SHA")
+    ap.add_argument(
+        "--per-prompt",
+        action="store_true",
+        help="Print the full per-prompt swing and token-cap table (default shows top-5 swings)",
+    )
     ap.add_argument("--json", action="store_true", help="Emit full JSON summary")
     args = ap.parse_args()
 
@@ -628,6 +730,9 @@ def main() -> int:
                 f"min_disagreements={ec['min_individual_disagreements']}, "
                 f"bare_boxed={ec['bare_boxed_correct']}, candidate_p50_matches={ec['candidate_p50_cross_think_matches']}]"
             )
+        table = format_per_prompt_table(res["per_prompt"], show_all=args.per_prompt, top_n=5)
+        if table:
+            print(table)
         if ra["issues"]:
             print("  CI gate issues: " + "; ".join(ra["issues"]))
     return 0 if res["rollout_audit"]["passed"] else 1

@@ -56,7 +56,9 @@ jobs:
 
           run(["evalcheck", "--version"], 0)
 
-          # 1. Omissions catches alias-only -1 shadowed task (exit 1)
+          # 1. Omissions catches alias-only -1 shadowed task (exit 1) and passes clean fixture (exit 0)
+          out_om_clean = json.loads(run(["evalcheck", "omissions", "examples/fixtures/lm_eval_clean", "--group", "demo_suite", "--json"], 0))
+          assert out_om_clean["passed"] and out_om_clean["summary"]["ok"] == 1
           out_om = json.loads(run(["evalcheck", "omissions", "examples/fixtures/lm_eval_omission", "--group", "demo_suite", "--json"], 1))
           assert not out_om["passed"] and out_om["summary"]["incomplete"] == 1
 
@@ -84,5 +86,120 @@ jobs:
           run(["evalcheck", "rollout", "examples/fixtures/rollouts_cot_sample.jsonl", "--max-truncation-rate", "nan"], 2)
           print("ALL E2E FIXTURE CLI CHECKS PASSED")
           EOF
-          python examples/audit_public_cot.py --help > /dev/null
+          python examples/audit_public_cot.py --help | grep -q -- "--per-prompt"
           python examples/audit_git_archive.py --help > /dev/null
+
+  test-action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run reusable action on clean fixture (expect pass / exit 0)
+        id: clean_check
+        uses: ./
+        with:
+          target: examples/fixtures/lm_eval_clean
+          mode: check
+          group: demo_suite
+          metric: acc_bytes,none
+
+      - name: Run reusable action on planted omission fixture (expect fail / exit 1)
+        id: omission_check
+        continue-on-error: true
+        uses: ./
+        with:
+          target: examples/fixtures/lm_eval_omission
+          mode: check
+          group: demo_suite
+          metric: acc_bytes,none
+
+      - name: Run reusable action in rollout mode on planted truncation fixture (expect fail / exit 1)
+        id: rollout_check
+        continue-on-error: true
+        uses: ./
+        with:
+          target: examples/fixtures/rollouts_cot_sample.jsonl
+          mode: rollout
+          expect-k: "2"
+          max-truncation-rate: "0.10"
+
+      - name: Run reusable action in stability mode with extra-args (expect pass / exit 0)
+        id: stability_check
+        uses: ./
+        with:
+          target: examples/fixtures/scores_long.tsv
+          mode: stability
+          extra-args: "--layout long -k 1 --dedupe first"
+
+      - name: Run reusable action with invalid mode (expect fail-closed / exit 2)
+        id: bad_mode
+        continue-on-error: true
+        uses: ./
+        with:
+          target: examples/fixtures/lm_eval_clean
+          mode: bogus
+
+      - name: Verify live composite action exit codes, outcomes, and JSON outputs
+        env:
+          CLEAN_OUTCOME: ${{ steps.clean_check.outcome }}
+          CLEAN_PASSED: ${{ steps.clean_check.outputs.passed }}
+          CLEAN_RC: ${{ steps.clean_check.outputs.exit-code }}
+          CLEAN_JSON: ${{ steps.clean_check.outputs.report-json }}
+          CLEAN_SUMMARY: ${{ steps.clean_check.outputs.summary }}
+          OM_OUTCOME: ${{ steps.omission_check.outcome }}
+          OM_PASSED: ${{ steps.omission_check.outputs.passed }}
+          OM_RC: ${{ steps.omission_check.outputs.exit-code }}
+          OM_JSON: ${{ steps.omission_check.outputs.report-json }}
+          OM_SUMMARY: ${{ steps.omission_check.outputs.summary }}
+          RL_OUTCOME: ${{ steps.rollout_check.outcome }}
+          RL_PASSED: ${{ steps.rollout_check.outputs.passed }}
+          RL_RC: ${{ steps.rollout_check.outputs.exit-code }}
+          RL_SUMMARY: ${{ steps.rollout_check.outputs.summary }}
+          ST_OUTCOME: ${{ steps.stability_check.outcome }}
+          ST_PASSED: ${{ steps.stability_check.outputs.passed }}
+          ST_RC: ${{ steps.stability_check.outputs.exit-code }}
+          ST_SUMMARY: ${{ steps.stability_check.outputs.summary }}
+          BAD_OUTCOME: ${{ steps.bad_mode.outcome }}
+          BAD_PASSED: ${{ steps.bad_mode.outputs.passed }}
+          BAD_RC: ${{ steps.bad_mode.outputs.exit-code }}
+          BAD_SUMMARY: ${{ steps.bad_mode.outputs.summary }}
+        run: |
+          python - <<'EOF'
+          import json, os
+          from pathlib import Path
+
+          assert os.environ["CLEAN_OUTCOME"] == "success"
+          assert os.environ["CLEAN_PASSED"] == "true"
+          assert os.environ["CLEAN_RC"] == "0"
+          clean_rep = json.loads(Path(os.environ["CLEAN_JSON"]).read_text(encoding="utf-8"))
+          assert clean_rep["passed"] is True and clean_rep["omissions"]["summary"]["ok"] == 1
+          clean_sum = json.loads(os.environ["CLEAN_SUMMARY"])
+          assert clean_sum["passed"] is True and clean_sum["exit_code"] == 0
+
+          assert os.environ["OM_OUTCOME"] == "failure"
+          assert os.environ["OM_PASSED"] == "false"
+          assert os.environ["OM_RC"] == "1"
+          om_rep = json.loads(Path(os.environ["OM_JSON"]).read_text(encoding="utf-8"))
+          assert om_rep["passed"] is False and om_rep["omissions"]["summary"]["incomplete"] == 1
+          om_sum = json.loads(os.environ["OM_SUMMARY"])
+          assert om_sum["passed"] is False and om_sum["exit_code"] == 1
+
+          assert os.environ["RL_OUTCOME"] == "failure"
+          assert os.environ["RL_PASSED"] == "false"
+          assert os.environ["RL_RC"] == "1"
+          rl_sum = json.loads(os.environ["RL_SUMMARY"])
+          assert rl_sum["passed"] is False and rl_sum["exit_code"] == 1
+
+          assert os.environ["ST_OUTCOME"] == "success"
+          assert os.environ["ST_PASSED"] == "true"
+          assert os.environ["ST_RC"] == "0"
+          st_sum = json.loads(os.environ["ST_SUMMARY"])
+          assert st_sum["passed"] is True and st_sum["runs"] == 3 and st_sum["unique_models"] == 3
+
+          assert os.environ["BAD_OUTCOME"] == "failure"
+          assert os.environ["BAD_PASSED"] == "false"
+          assert os.environ["BAD_RC"] == "2"
+          bad_sum = json.loads(os.environ["BAD_SUMMARY"])
+          assert bad_sum["passed"] is False and bad_sum["exit_code"] == 2
+          print("ALL LIVE GITHUB ACTION CHECKS PASSED")
+          EOF

@@ -30,6 +30,8 @@ Install directly from GitHub (do not run bare `pip install evalcheck`, as that P
 
 ```sh
 pip install "git+https://github.com/na-dev-12/evalcheck.git"
+# or pin a release tag:
+pip install "git+https://github.com/na-dev-12/evalcheck.git@v0.4.0"
 ```
 
 Or from a local checkout:
@@ -46,12 +48,28 @@ PYTHONPATH=src python3 -m evalcheck.cli --help
 
 Top-level Python API exports: `audit_path`, `audit_rollouts`, `audit_rollouts_file`, `analyze_stability`, `audit_scored_tsv`, `audit_paired_tsv`. When calling `analyze_stability(runs, tasks, matrix, task_weights=...)`, pass ordinary per-task scores in `matrix`; `task_weights` are applied internally unless `scores_are_weighted=True`.
 
+## Use in GitHub Actions
+
+Drop `evalcheck` into any CI workflow as a zero-dependency composite action:
+
+```yaml
+- uses: na-dev-12/evalcheck@v0.4.0
+  with:
+    target: results/
+    mode: check
+    group: demo_suite
+    metric: acc_bytes,none
+```
+
+The action installs directly from its checked-out path (`pip install --no-deps "$GITHUB_ACTION_PATH"`, avoiding PyPI package-name collisions), passes every input through `env:` without shell interpolation, propagates exit codes (`0` pass, `1` gate failure, `2` malformed input/arguments), writes a step summary, and exports `passed`, `exit-code`, `report-json`, and `summary` outputs. Additional inputs: `rollouts`, `expect-k`, `max-truncation-rate`, `max-parse-fail-rate`, `python-version` (default `3.12`), and `extra-args` (parsed with `shlex.split`).
+
 ## Quickstart (offline bundled fixtures)
 
 Every command below runs immediately against [`examples/fixtures/`](examples/fixtures/):
 
 ```sh
-# 1. Catch an alias-only -1 shadowed task in lm-eval (exits 1)
+# 1. Pass a clean lm-eval suite (exits 0) and catch an alias-only -1 shadowed task (exits 1)
+evalcheck omissions examples/fixtures/lm_eval_clean --group demo_suite
 evalcheck omissions examples/fixtures/lm_eval_omission --group demo_suite
 
 # 2. Catch truncation and post-stop parse failures in CoT rollouts (exits 1)
@@ -93,8 +111,19 @@ Note: `aime25` and `aime24` intentionally return exit `1` under the default `2%`
 
 ```sh
 PYTHONPATH=src python3 examples/audit_public_cot.py --split aime25 --out aime25.jsonl
+# (prints top-5 per-prompt extractor swings by default; pass --per-prompt for all 30 prompts)
 # (exits 1 because aime25 exceeds 2% truncation and 5% parse-fail gates; inspect saved aime25.jsonl:)
 evalcheck rollout aime25.jsonl --expect-k 64 --expected-prompts 30 --max-truncation-rate 0.02 --max-parse-fail-rate 0.05
+```
+
+```text
+# Top 5 AIME-25 per-prompt swings from `audit_public_cot.py --split aime25` (--per-prompt prints all 30):
+  prompt_index  gold  archived_correct  clean_correct  delta  max_total_tokens  cap_hits
+            18   106             11/64          57/64    +46             15327         0
+            29   293             16/64          30/64    +14             32768         1
+             3    19             28/64          37/64     +9             32768         2
+            26   149             18/64          25/64     +7             17868         0
+             8   510             20/64          22/64     +2             32768         1
 ```
 
 ```text
@@ -130,7 +159,7 @@ Key observations across all **5,840** rollouts:
   - **AIME-24 (`1,920`):** `90` missing `</think>` + `25` missing/empty post-`</think>` `\boxed{}` (`115` structural parse failures; `62 / 1,866 = 3.32%` after clean EOS) + `102` non-0..999 `\boxed{}` strings = **217 (`11.30%`)** without a valid AIME integer, plus `670` valid wrong and `1,033` valid correct.
   - **MATH-500 (`2,000`, unscored):** `13` missing `</think>`, `17` structural parse failures (`6 / 1,989 = 0.30%` after clean EOS).
 - **Extractor policy sensitivity & prompt concentration (AIME-25 / AIME-24):** Comparing LightEval's archived `math_pass@1:64_samples` prompt counts against an alternative post-`</think>` 0..999 `\boxed{...}` policy (note: the empirical `pass@64` printed above is policy-specific, distinct from archived `pass@1`):
-  - **AIME-25:** `746 / 1,920 (38.85%)` vs archived `664 / 1,920 (34.58%)` = net **+82 rollouts (+4.27 pp**, paired prompt-level SE `2.50 pp` across 30 prompts; `+84` across 10 prompts, `−2` across 2 prompts; minimum `86` individual disagreements; `748` allowing `\boxed{}` anywhere). **Dataset row 18 (`gold=106`) accounts for `46 / 82` (`56.1%`) of the net difference** (`57/64` post-`</think>` `\boxed{106}`, `52` bare, vs `11/64` archived); removing row 18 leaves **+1.94 pp** (`+36 / 1,856`) across the remaining 29 prompts. On **42** of those `57` rollouts, an approximation of `lighteval@d3da6b9b`'s priority-50 `re.DOTALL` regex (`extractive_match_utils.py:250`, registered ahead of `boxed_match_priority = 55`) produces a **candidate cross-`</think>` match** bridging `Final Answer**\n\boxed{106}\n</think>\n\nThe given product is:\n\n$$\prod...$$` (full causal attribution requires replaying `lighteval@d3da6b9b` + `latex2sympy2_extended`).
+  - **AIME-25:** `746 / 1,920 (38.85%)` vs archived `664 / 1,920 (34.58%)` = net **+82 rollouts (+4.27 pp**, paired prompt-level SE `2.50 pp` across 30 prompts; `+84` across 10 prompts, `−2` across 2 prompts; minimum `86` individual disagreements; `748` allowing `\boxed{}` anywhere). **Dataset row 18 (`gold=106`) accounts for `46 / 82` (`56.1%`) of the net difference** (`57/64` post-`</think>` `\boxed{106}`, `52` bare, vs `11/64` archived); its longest rollout is only `15,327` tokens including the prompt (`cap_hits=0`, less than half the `32,768` cap), cleanly separating row 18's `46` extractor losses from the `46` non-EOS token-cap hits elsewhere on AIME-25. Removing row 18 leaves **+1.94 pp** (`+36 / 1,856`) across the remaining 29 prompts. On **42** of those `57` rollouts, an approximation of `lighteval@d3da6b9b`'s priority-50 `re.DOTALL` regex (`extractive_match_utils.py:250`, registered ahead of `boxed_match_priority = 55`) produces a **candidate cross-`</think>` match** bridging `Final Answer**\n\boxed{106}\n</think>\n\nThe given product is:\n\n$$\prod...$$` (full causal attribution requires replaying `lighteval@d3da6b9b` + `latex2sympy2_extended`).
   - **AIME-24:** `1,033 / 1,920 (53.80%)` vs archived `1,011 / 1,920 (52.66%`, matching the model card's rounded `52.7%`) = net **+22 rollouts (+1.15 pp**, paired prompt-level SE `0.51 pp`; `+27` across 10 prompts, `−5` across 4 prompts; minimum `32` disagreements; `1,038` anywhere). On dataset row 7 (`gold=540`), LightEval credits `64/64` while rollout `s=41` hits `32,768` tokens in a repetition loop with no `</think>` and no `\boxed{}` (though earlier text states `"540"`).
 
 ### 2. Global PIQA archive (`baber/global-piqa-evals`, `1,222,200` answers)
@@ -170,7 +199,7 @@ Archive 4e5ffe9c [bytes]: 126 runs (124 unique models), 1,222,200 rows (9,700/ru
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-79 unit, brute-force oracle, golden-schema, and upstream-contract tests cover the hero fixture transcript, nested `group_subtasks` (including recursive subgroup verification and cycle detection), binary `[0, 1]` domain checks alongside large-perplexity relative tolerance, upstream-aligned multi-filter sample hash chains, OLMES/LightEval schema contracts (including bidirectional `metrics-all.jsonl`/`metrics.json` reconciliation, directory-name and broken-symlink handling, explicit `|<fewshot>` variant preservation, and root mixed-format detection), IEEE-754 BF16/FP16 output-grid compatibility, binary64 vs exact `Fraction` tie and raw-nat bounds, cross-run Git archive alignment and study-table export, weighted/unweighted leave-`k`-out stability with exact zero-residual checking and `check` weighting binding, rollout telemetry/abstention contracts, and the public CoT adapter.
+84 unit, brute-force oracle, golden-schema, and upstream-contract tests cover the hero fixture transcript, nested `group_subtasks` (including recursive subgroup verification and cycle detection), binary `[0, 1]` domain checks alongside large-perplexity relative tolerance, upstream-aligned multi-filter sample hash chains, OLMES/LightEval schema contracts (including bidirectional `metrics-all.jsonl`/`metrics.json` reconciliation, directory-name and broken-symlink handling, explicit `|<fewshot>` variant preservation, and root mixed-format detection), IEEE-754 BF16/FP16 output-grid compatibility, binary64 vs exact `Fraction` tie and raw-nat bounds, cross-run Git archive alignment and study-table export, weighted/unweighted leave-`k`-out stability with exact zero-residual checking and `check` weighting binding, rollout telemetry/abstention contracts, the public CoT adapter's per-prompt swing breakdown, and the composite GitHub Action (`action.yml`) shell-injection and exit-code contracts.
 
 ## License
 
