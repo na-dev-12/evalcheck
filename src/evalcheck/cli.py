@@ -15,6 +15,7 @@ from typing import Any, Sequence
 
 from evalcheck import __version__
 from evalcheck.compare import compare_rollouts
+from evalcheck.html_report import render_html_report, write_html_report
 from evalcheck.omissions import audit_path
 from evalcheck.rollout import audit_rollouts
 from evalcheck.stability import (
@@ -63,7 +64,12 @@ def _cmd_omissions(args: argparse.Namespace) -> int:
         check_samples=args.samples,
         samples_dir=Path(args.samples_dir) if args.samples_dir else None,
         require_predictions=args.require_predictions,
+        standalone=args.standalone,
+        expected_tasks=args.expected_tasks,
+        check_sample_roster=args.check_sample_roster,
     )
+    if args.html_out:
+        write_html_report(Path(args.html_out), render_html_report("omissions", report, label=args.target))
     if args.json:
         _emit_json(report)
     else:
@@ -81,7 +87,40 @@ def _cmd_omissions(args: argparse.Namespace) -> int:
                 remaining = len(display_items) - args.limit
                 print(f"  ... ({remaining} more non-ok checks; pass --verbose or --json for full output)")
                 break
-            if item["format"] == "lm-eval":
+            if item["format"] == "lm-eval" and item.get("mode") == "standalone":
+                mets_list = item.get("metrics_checked") or ([item["metric"]] if item.get("metric") else [])
+                mets_str = ",".join(mets_list) if mets_list else "n/a"
+                bin_suffix = (
+                    f" | binary_int_checked={item['binary_metrics_checked']:,}"
+                    if item.get("binary_metrics_checked")
+                    else ""
+                )
+                print(
+                    f"  [{item['status'].upper()}] {item['model']} | standalone | {mets_str} | "
+                    f"{item['scored_tasks']}/{item['declared_tasks']} tasks "
+                    f"({item['scored_rows']:,}/{item['declared_rows']:,} rows){bin_suffix}"
+                )
+                for miss in item["missing"]:
+                    extra = f" logged_correct={miss['logged_correct']}" if "logged_correct" in miss else ""
+                    print(
+                        f"      missing: {miss['task']} ({miss['reason']}, config={miss['config_key']}, "
+                        f"rows={miss['effective_rows']}{extra})"
+                    )
+                for im in item.get("integer_count_mismatches", []):
+                    print(
+                        f"      integer-count mismatch: {im['task']} [{im['metric']}] "
+                        f"val={im['value']:.8f} != {im['nearest_count']}/{im['effective_rows']} "
+                        f"(err={im['abs_error']:.3e})"
+                    )
+                for rc in item.get("renamed_configs", []):
+                    print(f"      renamed config: {rc['task']} -> {rc['config_key']}")
+                if "samples_verified" in item:
+                    sv = item["samples_verified"]
+                    print(
+                        f"      samples ({sv['verification_scope']}): "
+                        f"tasks={sv['tasks_verified']:,} rows={sv['total_rows']:,}"
+                    )
+            elif item["format"] == "lm-eval":
                 nested_tag = f" [nested d={item['nesting_depth']}]" if item.get("nested") else ""
                 pub_str = f"{item['published']:.6f}" if item["published"] is not None else "non-finite"
                 print(
@@ -234,6 +273,9 @@ def _cmd_ties(args: argparse.Namespace) -> int:
     report["passed"] = passed
     report["gate_failures"] = gate_failures
 
+    if args.html_out:
+        write_html_report(Path(args.html_out), render_html_report("ties", report, label=args.file))
+
     if args.json:
         _emit_json(report)
     elif report["mode"] == "paired_run_tsv":
@@ -347,6 +389,9 @@ def _cmd_stability(args: argparse.Namespace) -> int:
     report["passed"] = passed
     report["gate_failures"] = gate_failures
 
+    if args.html_out:
+        write_html_report(Path(args.html_out), render_html_report("stability", report, label=args.target))
+
     if args.json:
         _emit_json(report)
     else:
@@ -417,6 +462,8 @@ def _cmd_rollout(args: argparse.Namespace) -> int:
             max_truncation_rate=args.max_truncation_rate,
             max_parse_fail_rate=args.max_parse_fail_rate,
         )
+    if args.html_out:
+        write_html_report(Path(args.html_out), render_html_report("rollout", report, label=args.file))
     if args.json:
         _emit_json(report)
     else:
@@ -503,6 +550,9 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             max_truncation_increase=args.max_truncation_increase,
             max_parse_fail_increase=args.max_parse_fail_increase,
         )
+
+    if args.html_out:
+        write_html_report(Path(args.html_out), render_html_report("compare", report))
 
     if args.json:
         _emit_json(report)
@@ -618,7 +668,10 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
 def _resolve_check_weighting(om_report: dict[str, Any], requested: str | None, directory: Path, group: str, metric: str) -> str:
     """Bind stability weighting in `evalcheck check` to the aggregation rule validated by omissions."""
-    lme_reports = [r for r in om_report["reports"] if r.get("format") == "lm-eval"]
+    lme_reports = [
+        r for r in om_report["reports"]
+        if r.get("format") == "lm-eval" and r.get("mode") != "standalone"
+    ]
     matched_sets = [set(r.get("matches_published", [])) for r in lme_reports]
     if not matched_sets:
         return requested or "equal"
@@ -683,6 +736,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
         check_samples=args.samples,
         samples_dir=Path(args.samples_dir) if args.samples_dir else None,
         require_predictions=args.require_predictions,
+        standalone=args.standalone,
+        expected_tasks=args.expected_tasks,
+        check_sample_roster=args.check_sample_roster,
     )
     combined: dict[str, Any] = {"omissions": om}
     gate_failures: list[str] = []
@@ -693,7 +749,15 @@ def _cmd_check(args: argparse.Namespace) -> int:
     stab_gate_requested = args.max_median_flips is not None or args.max_margin_flips is not None
 
     if target.is_dir() and om["format"] == "lm-eval":
-        if not args.group or not args.metric:
+        all_standalone = bool(om["reports"]) and all(r.get("mode") == "standalone" for r in om["reports"])
+        if all_standalone or args.standalone:
+            if stab_gate_requested:
+                raise ValueError("--max-median-flips / --max-margin-flips require grouped lm-eval runs with --group and --metric")
+            combined["stability"] = {
+                "status": "skipped",
+                "reason": "standalone group-less lm-eval runs have no group aggregate for stability analysis",
+            }
+        elif not args.group or not args.metric:
             if stab_gate_requested:
                 raise ValueError("--max-median-flips / --max-margin-flips require --group and --metric")
             combined["stability"] = {
@@ -776,6 +840,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
     passed = len(gate_failures) == 0
     combined["passed"] = passed
     combined["gate_failures"] = gate_failures
+    if args.html_out:
+        write_html_report(Path(args.html_out), render_html_report("check", combined, label=str(target)))
     if args.json:
         _emit_json(combined)
     else:
@@ -813,15 +879,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_om = sub.add_parser("omissions", help="Check lm-eval (flat or nested), OLMES, or LightEval for silent task omissions.", allow_abbrev=False)
+    p_om = sub.add_parser("omissions", help="Check lm-eval (grouped or standalone), OLMES, or LightEval for silent task omissions.", allow_abbrev=False)
     p_om.add_argument("target", help="Result JSON file or directory of eval results")
     p_om.add_argument("--group", help="Group name (lm-eval)")
     p_om.add_argument("--metric", help="Metric with filter, e.g. acc_bytes,none (lm-eval)")
+    p_om.add_argument("--standalone", action="store_true", help="Force standalone group-less lm-eval task reconciliation")
+    p_om.add_argument("--expected-tasks", help="Comma-separated expected task names or path to a newline-delimited task roster file (lm-eval)")
+    p_om.add_argument("--check-sample-roster", action="store_true", help="Discover companion samples_<config_key>_<stamp>.jsonl filenames and verify every logged task appears in results/configs/n-samples/task_hashes")
     p_om.add_argument("--samples", action="store_true", help="Verify timestamp-matched sample JSONL task-hash chains and logged metric bits")
     p_om.add_argument("--samples-dir", help="Override directory containing samples_*.jsonl files")
     p_om.add_argument("--require-predictions", action="store_true", help="Require every OLMES task to have a verified predictions.jsonl file")
     p_om.add_argument("--limit", type=int, default=10, help="Max non-ok rows to print in text mode")
     p_om.add_argument("--verbose", action="store_true", help="Show passing checks too")
+    p_om.add_argument("--html-out", help="Write a self-contained interactive HTML report to this path")
     p_om.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_om.set_defaults(func=_cmd_omissions)
 
@@ -838,6 +908,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ties.add_argument("--subject-col", help="Optional subject column name for macro-average and per-subject tie gating")
     p_ties.add_argument("--expect", type=int, help="Require exact row count")
     p_ties.add_argument("--changes", help="Write tied rows atomically to a new TSV path")
+    p_ties.add_argument("--html-out", help="Write a self-contained interactive HTML report to this path")
     p_ties.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_ties.set_defaults(func=_cmd_ties)
 
@@ -857,6 +928,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stab.add_argument("--highlight", help="Comma-separated k task names to benchmark against all other drops")
     p_stab.add_argument("--max-median-flips", type=float, help="Exit 1 if median reversals exceed threshold")
     p_stab.add_argument("--max-margin-flips", type=float, help="Exit 1 if max margin-filtered reversals exceed threshold")
+    p_stab.add_argument("--html-out", help="Write a self-contained interactive HTML report to this path")
     p_stab.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_stab.set_defaults(func=_cmd_stability)
 
@@ -866,6 +938,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_roll.add_argument("--expected-prompts", type=int, help="Require exact unique prompt count")
     p_roll.add_argument("--max-truncation-rate", type=float, help="Exit 1 if truncation rate exceeds threshold (fails closed on missing/unknown finish_reason)")
     p_roll.add_argument("--max-parse-fail-rate", type=float, help="Exit 1 if parse failure rate exceeds threshold (fails closed on missing extraction telemetry)")
+    p_roll.add_argument("--html-out", help="Write a self-contained interactive HTML report to this path")
     p_roll.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_roll.set_defaults(func=_cmd_rollout)
 
@@ -923,6 +996,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Exit 1 if parse-failure rate increases by more than threshold (fails closed on missing telemetry)",
     )
+    p_cmp.add_argument("--html-out", help="Write a self-contained interactive HTML report to this path")
     p_cmp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_cmp.set_defaults(func=_cmd_compare)
 
@@ -931,6 +1005,9 @@ def build_parser() -> argparse.ArgumentParser:
         p_chk.add_argument("target", help="Result file or directory")
         p_chk.add_argument("--group", help="Group name")
         p_chk.add_argument("--metric", help="Metric key")
+        p_chk.add_argument("--standalone", action="store_true", help="Force standalone group-less lm-eval task reconciliation")
+        p_chk.add_argument("--expected-tasks", help="Comma-separated expected task names or path to a newline-delimited task roster file (lm-eval)")
+        p_chk.add_argument("--check-sample-roster", action="store_true", help="Verify companion samples_<config_key>_<stamp>.jsonl filenames against results/configs/n-samples/task_hashes")
         p_chk.add_argument("--samples", action="store_true", help="Verify sample files")
         p_chk.add_argument("--samples-dir", help="Override directory containing samples_*.jsonl files")
         p_chk.add_argument("--require-predictions", action="store_true", help="Require verified OLMES predictions.jsonl files")
@@ -945,6 +1022,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_chk.add_argument("--expected-prompts", type=int, help="Expected unique prompt count for --rollouts")
         p_chk.add_argument("--max-truncation-rate", type=float, help="Max allowed truncation rate for --rollouts")
         p_chk.add_argument("--max-parse-fail-rate", type=float, help="Max allowed parse failure rate for --rollouts")
+        p_chk.add_argument("--html-out", help="Write a self-contained interactive HTML report to this path")
         p_chk.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
         p_chk.set_defaults(func=_cmd_check)
 

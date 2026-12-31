@@ -85,6 +85,8 @@ class TestGitHubAction(unittest.TestCase):
             "INPUT_EXPECT_K",
             "INPUT_MAX_TRUNCATION_RATE",
             "INPUT_MAX_PARSE_FAIL_RATE",
+            "INPUT_EXPECTED_TASKS",
+            "INPUT_HTML_OUT",
             "INPUT_EXTRA_ARGS",
         ):
             env.pop(key, None)
@@ -118,11 +120,13 @@ class TestGitHubAction(unittest.TestCase):
             "expect-k:",
             "max-truncation-rate:",
             "max-parse-fail-rate:",
+            "expected-tasks:",
+            "html-out:",
             "python-version:",
             "extra-args:",
         ):
             self.assertIn(inp, self.action_text)
-        for out_key in ("passed:", "exit-code:", "report-json:", "summary:"):
+        for out_key in ("passed:", "exit-code:", "report-json:", "report-html:", "summary:"):
             self.assertIn(out_key, self.action_text)
 
         # CRITICAL: ZERO `${{ ... }}` expressions inside any `run:` block!
@@ -355,12 +359,69 @@ class TestGitHubAction(unittest.TestCase):
                 {"INPUT_TARGET": "examples/fixtures/lm_eval_clean", "INPUT_MODE": "check", "INPUT_EXTRA_ARGS": '"unclosed'},
                 {"INPUT_TARGET": "examples/fixtures/lm_eval_clean", "INPUT_MODE": "check", "INPUT_EXTRA_ARGS": "--"},
                 {"INPUT_TARGET": "examples/fixtures/lm_eval_clean", "INPUT_MODE": "check", "INPUT_EXTRA_ARGS": "--help"},
+                {
+                    "INPUT_TARGET": "examples/fixtures/rollouts_cot_sample.jsonl",
+                    "INPUT_MODE": "rollout",
+                    "INPUT_EXPECTED_TASKS": "t1,t2",
+                },
             ]
             for idx, inp in enumerate(bad_cases):
                 proc, out, _ = self._run_action_step(inp, t / f"bad_{idx}")
                 self.assertEqual(proc.returncode, 2, f"bad case {idx} expected rc=2, got {proc.returncode}")
                 self.assertEqual(out["passed"], "false")
                 self.assertEqual(out["exit-code"], "2")
+
+    def test_action_html_out_and_expected_tasks_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            html_cmp = t / "compare_report.html"
+            proc_c, out_c, _ = self._run_action_step(
+                {
+                    "INPUT_TARGET": "examples/fixtures/rollouts_compare_a.jsonl",
+                    "INPUT_TARGET_B": "examples/fixtures/rollouts_compare_b.jsonl",
+                    "INPUT_MODE": "compare",
+                    "INPUT_HTML_OUT": str(html_cmp),
+                    "INPUT_EXTRA_ARGS": "--group-field subject",
+                },
+                t / "act_html_cmp",
+            )
+            self.assertEqual(proc_c.returncode, 0, proc_c.stderr)
+            self.assertEqual(out_c["report-html"], str(html_cmp))
+            self.assertTrue(html_cmp.is_file())
+            self.assertIn("6-Way Error Transition Matrix", html_cmp.read_text(encoding="utf-8"))
+
+            html_om = t / "omissions_report.html"
+            proc_o, out_o, _ = self._run_action_step(
+                {
+                    "INPUT_TARGET": "examples/fixtures/lm_eval_clean",
+                    "INPUT_MODE": "omissions",
+                    "INPUT_GROUP": "demo_suite",
+                    "INPUT_EXPECTED_TASKS": "mrl_eng_latn,missing_lang",
+                    "INPUT_HTML_OUT": str(html_om),
+                },
+                t / "act_exp_tasks",
+            )
+            self.assertEqual(proc_o.returncode, 1)
+            self.assertEqual(out_o["passed"], "false")
+            self.assertEqual(out_o["report-html"], str(html_om))
+            self.assertTrue(html_om.is_file())
+            self.assertIn("missing_lang", html_om.read_text(encoding="utf-8"))
+
+            html_ties = t / "ties_report.html"
+            proc_t, out_t, _ = self._run_action_step(
+                {
+                    "INPUT_TARGET": "examples/fixtures/mcq_ties.tsv",
+                    "INPUT_MODE": "ties",
+                    "INPUT_HTML_OUT": str(html_ties),
+                    "INPUT_EXTRA_ARGS": "--fail-on-collapse",
+                },
+                t / "act_html_ties",
+            )
+            self.assertEqual(proc_t.returncode, 1)
+            self.assertEqual(out_t["passed"], "false")
+            self.assertEqual(out_t["report-html"], str(html_ties))
+            self.assertTrue(html_ties.is_file())
+            self.assertIn("Tie-Breaking &amp; Near-Tie Sensitivity Audit", html_ties.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

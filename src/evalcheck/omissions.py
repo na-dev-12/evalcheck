@@ -22,7 +22,7 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 TOL = 1e-12
 REL_TOL = 1e-11
@@ -225,8 +225,8 @@ def _resolve_leaf_tasks(
 def _verify_lm_eval_samples(
     result_path: Path,
     config_key: str,
-    filter_tag: str,
-    metric_base: str,
+    filter_tag: str | None,
+    metric_base: str | None,
     expected_rows: int,
     expected_digest: str,
     samples_dir: Path | None = None,
@@ -236,13 +236,16 @@ def _verify_lm_eval_samples(
     Follows upstream `lm_eval/loggers/evaluation_tracker.py` (both `fa9330f9` and `65a25f43`):
     the cumulative SHA-256 task_hash is computed over EVERY logged sample row in file order
     across all filters, while document uniqueness, row count, and metric bits are verified
-    on the subset matching `filter_tag`.
+    on the subset matching `filter_tag` (or across every observed filter when `filter_tag is None`
+    and `metric_base is None`).
     """
     stamp_match = re.fullmatch(r"results_([0-9.T:+-]+)\.json", result_path.name)
     _need(
         stamp_match is not None and re.fullmatch(r"[a-zA-Z0-9_.:-]+", config_key) is not None,
         "unsupported filename or task key for sample verification",
     )
+    if filter_tag is None:
+        _need(metric_base is None, "metric_base requires an explicit filter_tag")
     base_dir = samples_dir if samples_dir is not None else result_path.parent
     log_path = base_dir / f"samples_{config_key}_{stamp_match[1]}.jsonl"
     _need(not log_path.is_symlink(), f"refusing symlink sample file: {log_path.name}")
@@ -251,6 +254,7 @@ def _verify_lm_eval_samples(
 
     hasher = hashlib.sha256()
     seen_ids: set[int] = set()
+    seen_ids_by_filter: dict[str, set[int]] = defaultdict(set)
     correct = 0
     matched_rows = 0
     seen_filters: set[str] = set()
@@ -270,6 +274,19 @@ def _verify_lm_eval_samples(
             row_filter = row.get("filter")
             if isinstance(row_filter, str):
                 seen_filters.add(row_filter)
+            if filter_tag is None:
+                _need(
+                    isinstance(row_filter, str) and bool(row_filter),
+                    "missing or invalid filter in sample file",
+                )
+                doc_id = row.get("doc_id")
+                _need(
+                    type(doc_id) is int and doc_id >= 0 and doc_id not in seen_ids_by_filter[row_filter],
+                    "invalid or duplicate doc_id in sample file",
+                )
+                seen_ids_by_filter[row_filter].add(doc_id)
+                matched_rows += 1
+                continue
             if row_filter != filter_tag:
                 continue
             matched_rows += 1
@@ -279,19 +296,566 @@ def _verify_lm_eval_samples(
                 "invalid or duplicate doc_id in sample file",
             )
             seen_ids.add(doc_id)
-            metrics_list = row.get("metrics")
-            _need(
-                isinstance(metrics_list, list) and metrics_list.count(metric_base) == 1,
-                f"metric {metric_base!r} absent from row metrics",
-            )
-            bit = _finite_scalar(row.get(metric_base), f"sample {metric_base}")
-            _need(bit in (0.0, 1.0), "expected binary per-example accuracy")
-            correct += int(bit)
+            if metric_base is not None:
+                metrics_list = row.get("metrics")
+                _need(
+                    isinstance(metrics_list, list) and metrics_list.count(metric_base) == 1,
+                    f"metric {metric_base!r} absent from row metrics",
+                )
+                bit = _finite_scalar(row.get(metric_base), f"sample {metric_base}")
+                _need(bit in (0.0, 1.0), "expected binary per-example accuracy")
+                correct += int(bit)
+
+    if filter_tag is None:
+        _need(bool(seen_ids_by_filter), "sample file contains no sample rows")
+        _need(hasher.hexdigest() == expected_digest, "sample task_hash chain mismatch")
+        for f_name, f_ids in seen_ids_by_filter.items():
+            _need(len(f_ids) == expected_rows, f"effective sample row count mismatch for filter {f_name!r}")
+        return {"correct": 0, "rows": expected_rows}
 
     _need(matched_rows > 0, f"sample row filter {filter_tag!r} not found (seen filters: {sorted(seen_filters)})")
     _need(hasher.hexdigest() == expected_digest, "sample task_hash chain mismatch")
     _need(len(seen_ids) == expected_rows, "effective sample row count mismatch")
     return {"correct": correct, "rows": len(seen_ids)}
+
+
+_EXPECTED_TASKS_ROSTER_EXTENSIONS = (".txt", ".lst", ".list", ".tsv", ".csv")
+_EXPECTED_TASKS_PATH_PREFIXES = ("/", "./", "../", "~/")
+
+
+def _parse_expected_tasks_file_text(text: str) -> list[str]:
+    """Parse non-comment lines of a task roster file, splitting on commas and newlines."""
+    parts: list[str] = []
+    for ln in text.splitlines():
+        if not ln.strip() or ln.lstrip().startswith("#"):
+            continue
+        for raw_tok in ln.split(","):
+            tok = raw_tok.strip()
+            _need(bool(tok), "--expected-tasks file contains an empty task name")
+            _need(
+                not any(ch.isspace() for ch in tok),
+                f"--expected-tasks file contains whitespace in task name: {tok!r}",
+            )
+            parts.append(tok)
+    return parts
+
+
+def _parse_expected_tasks(expected_tasks: Sequence[str] | str | Path | None) -> list[str] | None:
+    """Parse --expected-tasks from a comma-separated string, roster file, or sequence."""
+    if expected_tasks is None:
+        return None
+    if isinstance(expected_tasks, Path):
+        cand_path = expected_tasks.expanduser()
+        if cand_path.is_dir():
+            raise ValueError(f"--expected-tasks path is a directory: {cand_path}")
+        if not cand_path.is_file():
+            raise FileNotFoundError(f"expected-tasks file not found: {cand_path}")
+        parts = _parse_expected_tasks_file_text(cand_path.read_text(encoding="utf-8-sig"))
+    elif isinstance(expected_tasks, str):
+        raw = expected_tasks.strip()
+        _need(bool(raw), "--expected-tasks must not be empty")
+        is_explicit_path = raw.startswith(_EXPECTED_TASKS_PATH_PREFIXES) or (
+            "," not in raw and raw.lower().endswith(_EXPECTED_TASKS_ROSTER_EXTENSIONS)
+        )
+        if is_explicit_path:
+            cand_path = Path(raw).expanduser()
+            if cand_path.is_dir():
+                raise ValueError(f"--expected-tasks path is a directory: {cand_path}")
+            if not cand_path.is_file():
+                raise FileNotFoundError(f"expected-tasks file not found: {raw}")
+            parts = _parse_expected_tasks_file_text(cand_path.read_text(encoding="utf-8-sig"))
+        elif "," in raw:
+            parts = [tok.strip() for tok in raw.split(",")]
+            _need(all(bool(tok) for tok in parts), "--expected-tasks contains an empty task name")
+        else:
+            cand_path = Path(raw).expanduser()
+            if cand_path.is_file():
+                parts = _parse_expected_tasks_file_text(cand_path.read_text(encoding="utf-8-sig"))
+            else:
+                parts = [raw]
+    else:
+        parts = []
+        for item in expected_tasks:
+            _need(isinstance(item, str) and bool(item.strip()), f"invalid expected task name: {item!r}")
+            parts.append(item.strip())
+    _need(bool(parts), "--expected-tasks resolved to an empty task list")
+    return sorted(set(parts))
+
+
+def _supports_strict_binary_int_count(cfg: Any, score_base: str) -> bool:
+    """Return True only when lm-eval task config guarantees per-doc {0, 1} mean over `effective` rows."""
+    if not isinstance(cfg, dict):
+        return True
+    repeats = cfg.get("repeats")
+    if repeats is not None and (isinstance(repeats, bool) or repeats != 1):
+        return False
+    if cfg.get("process_results"):
+        return False
+    mlist = cfg.get("metric_list")
+    if isinstance(mlist, list):
+        for m_entry in mlist:
+            if isinstance(m_entry, dict) and m_entry.get("metric") == score_base:
+                agg = m_entry.get("aggregation")
+                if agg is not None and agg != "mean":
+                    return False
+    return True
+
+
+def _discover_sample_roster_keys(result_path: Path, samples_dir: Path | None = None) -> list[str]:
+    """Discover companion samples_<config_key>_<stamp>.jsonl config keys without reading sample rows."""
+    stamp_match = re.fullmatch(r"results_([0-9.T:+-]+)\.json", result_path.name)
+    _need(
+        stamp_match is not None,
+        f"unsupported filename {result_path.name!r} for --check-sample-roster (expected results_<timestamp>.json)",
+    )
+    stamp = stamp_match[1]
+    base_dir = samples_dir if samples_dir is not None else result_path.parent
+    if not base_dir.is_dir():
+        raise FileNotFoundError(f"samples directory not found: {base_dir}")
+
+    prefix = "samples_"
+    suffix = f"_{stamp}.jsonl"
+    found: list[str] = []
+    for entry in sorted(base_dir.iterdir()):
+        name = entry.name
+        if not (name.startswith(prefix) and name.endswith(suffix)):
+            continue
+        if len(name) <= len(prefix) + len(suffix):
+            continue
+        _need(not entry.is_symlink(), f"refusing symlink sample file: {name}")
+        if not entry.is_file():
+            continue
+        found.append(name[len(prefix) : -len(suffix)])
+    if not found:
+        raise FileNotFoundError(f"no companion samples_*_{stamp}.jsonl files found in {base_dir}")
+    return sorted(set(found))
+
+
+def _audit_lm_eval_standalone(
+    path: Path,
+    obj: dict[str, Any],
+    results: dict[str, Any],
+    subtasks_map: dict[str, Any],
+    groups_map: dict[str, Any],
+    configs: dict[str, Any],
+    n_samples: dict[str, Any],
+    task_hashes: dict[str, Any],
+    *,
+    metric: str | None = None,
+    check_samples: bool = False,
+    samples_dir: Path | None = None,
+    expected_tasks_list: list[str] | None = None,
+    check_sample_roster: bool = False,
+    sample_roster_keys: Sequence[str] | None = None,
+    _allow_empty_sample_roster: bool = False,
+    _force_require_task_hashes: bool = False,
+) -> list[dict[str, Any]]:
+    """Audit a group-less / standalone lm-evaluation-harness results JSON."""
+    if metric is not None:
+        score_base_req, sep_req, filter_tag_req = metric.partition(",")
+        _need(
+            sep_req == "," and bool(score_base_req) and bool(filter_tag_req),
+            f"invalid metric key: {metric!r}",
+        )
+        if check_samples:
+            _need(score_base_req in LM_EVAL_BINARY_METRICS, f"--samples requires binary metric, got {score_base_req}")
+
+    if sample_roster_keys is not None:
+        roster_list = []
+        for k in sample_roster_keys:
+            _need(isinstance(k, str) and bool(k.strip()), f"invalid sample roster key: {k!r}")
+            roster_list.append(k.strip())
+        if not _allow_empty_sample_roster:
+            _need(bool(roster_list), "sample_roster_keys must not be empty when provided")
+        roster_keys = sorted(set(roster_list))
+        roster_checked = True
+    elif check_sample_roster:
+        roster_keys = _discover_sample_roster_keys(path, samples_dir=samples_dir)
+        roster_checked = True
+    else:
+        roster_keys = []
+        roster_checked = False
+    roster_keys_set: set[str] = set(roster_keys) if roster_checked else set()
+
+    # Ignore non-empty group aggregate keys when --standalone is forced on a grouped file
+    group_keys: set[str] = {
+        k for k, v in subtasks_map.items() if isinstance(v, list) and len(v) > 0
+    } | set(groups_map.keys())
+
+    task_to_config_keys: dict[str, list[str]] = defaultdict(list)
+    config_key_to_task: dict[str, str] = {}
+    invalid_config_keys: set[str] = set()
+    for cfg_key, cfg in configs.items():
+        if cfg_key in group_keys:
+            continue
+        if isinstance(cfg, dict) and isinstance(cfg.get("task"), str) and cfg["task"].strip():
+            tname = cfg["task"]
+            task_to_config_keys[tname].append(cfg_key)
+            config_key_to_task[cfg_key] = tname
+        else:
+            invalid_config_keys.add(cfg_key)
+            task_to_config_keys[cfg_key].append(cfg_key)
+            config_key_to_task[cfg_key] = cfg_key
+
+    expected_union: set[str] = set()
+    expected_union.update(task_to_config_keys.keys())
+    for rk in results.keys():
+        if rk not in group_keys:
+            expected_union.add(config_key_to_task.get(rk, rk))
+    for nk in n_samples.keys():
+        if nk not in group_keys:
+            expected_union.add(config_key_to_task.get(nk, nk))
+    for hk in task_hashes.keys():
+        if hk not in group_keys:
+            expected_union.add(config_key_to_task.get(hk, hk))
+    for sk_empty, sv_empty in subtasks_map.items():
+        if isinstance(sv_empty, list) and len(sv_empty) == 0 and sk_empty not in group_keys:
+            expected_union.add(config_key_to_task.get(sk_empty, sk_empty))
+    if expected_tasks_list is not None:
+        expected_union.update(expected_tasks_list)
+    for sk in roster_keys:
+        expected_union.add(config_key_to_task.get(sk, sk))
+
+    all_tasks = sorted(expected_union)
+    _need(bool(all_tasks), "no standalone tasks found in lm-eval result")
+
+    # Discover all metric bases observed across results (used to validate config metric_list without false positives)
+    observed_metric_bases: set[str] = set()
+    for tname in all_tasks:
+        if tname in group_keys:
+            continue
+        slot = results.get(tname)
+        if isinstance(slot, dict):
+            for k in slot.keys():
+                if "," in k and "_stderr," not in k:
+                    base, _, _ = k.partition(",")
+                    if base:
+                        observed_metric_bases.add(base)
+
+    require_task_hashes = bool(task_hashes) or _force_require_task_hashes or check_samples or roster_checked
+
+    declared_rows = 0
+    scored_rows = 0
+    scored_tasks = 0
+    binary_metrics_checked = 0
+    max_int_err = 0.0
+    missing_tasks: list[dict[str, Any]] = []
+    renamed_configs: list[dict[str, Any]] = []
+    invalid_values: list[dict[str, Any]] = []
+    integer_count_mismatches: list[dict[str, Any]] = []
+    checked_metrics_seen: set[str] = set()
+
+    # Sample verification accumulators (when --samples is enabled)
+    sample_tasks_verified = 0
+    sample_rows_verified = 0
+    samples_by_metric: dict[str, dict[str, int]] = {}
+
+    for task_name in all_tasks:
+        cfg_keys = [] if task_name in group_keys else sorted(task_to_config_keys.get(task_name, []))
+        reasons: list[str] = []
+        cfg_key: str | None = None
+
+        if len(cfg_keys) == 0:
+            reasons.append("absent_from_configs")
+            lookup_key = task_name
+        elif len(cfg_keys) > 1:
+            reasons.append("duplicate_config_keys")
+            cfg_key = cfg_keys[0]
+            lookup_key = cfg_key
+            for ck in cfg_keys:
+                if ck != task_name:
+                    renamed_configs.append({
+                        "task": task_name,
+                        "config_key": ck,
+                        "suffix_shadowing": ck.startswith(task_name + "-"),
+                    })
+        else:
+            cfg_key = cfg_keys[0]
+            lookup_key = cfg_key
+            if cfg_key in invalid_config_keys:
+                reasons.append("absent_from_configs")
+            elif cfg_key != task_name:
+                renamed_configs.append({
+                    "task": task_name,
+                    "config_key": cfg_key,
+                    "suffix_shadowing": cfg_key.startswith(task_name + "-"),
+                })
+
+        # Check n-samples
+        eff: int | None = None
+        if task_name in group_keys or lookup_key not in n_samples:
+            reasons.append("absent_from_n_samples")
+        else:
+            ns_entry = n_samples[lookup_key]
+            raw_eff = ns_entry.get("effective") if isinstance(ns_entry, dict) else None
+            if type(raw_eff) is int and raw_eff > 0:
+                eff = raw_eff
+                declared_rows += eff
+            else:
+                reasons.append("invalid_n_samples")
+
+        # Check task_hashes
+        task_hash_val: str | None = None
+        if require_task_hashes:
+            if task_name in group_keys or lookup_key not in task_hashes:
+                reasons.append("absent_from_task_hashes")
+            else:
+                th = task_hashes[lookup_key]
+                if isinstance(th, str) and bool(th.strip()):
+                    task_hash_val = th
+                else:
+                    reasons.append("absent_from_task_hashes")
+
+        if roster_checked and lookup_key not in roster_keys_set:
+            reasons.append("missing_sample_file")
+
+        # Check results slot
+        slot = None if task_name in group_keys else results.get(task_name)
+        if slot is not None and not isinstance(slot, dict):
+            raise ValueError(f"results[{task_name!r}] is not an object")
+
+        task_metrics: list[str] = []
+        result_issue: str | None = None
+        if slot is None:
+            result_issue = "absent_from_results"
+        elif metric is not None:
+            if metric not in slot:
+                result_issue = "alias_only" if set(slot.keys()) == {"alias"} else "metric_absent"
+            else:
+                task_metrics = [metric]
+        else:
+            task_metrics = sorted(k for k in slot.keys() if "," in k and "_stderr," not in k)
+            if not task_metrics:
+                result_issue = "alias_only" if set(slot.keys()) == {"alias"} else "metric_absent"
+            elif cfg_key is not None and isinstance(configs.get(cfg_key), dict):
+                # Check if config metric_list declares a known/observed metric absent from this task's results
+                mlist = configs[cfg_key].get("metric_list")
+                if isinstance(mlist, list):
+                    present_bases = {k.partition(",")[0] for k in task_metrics}
+                    for m_entry in mlist:
+                        if isinstance(m_entry, dict) and isinstance(m_entry.get("metric"), str):
+                            m_base = m_entry["metric"]
+                            if (m_base in LM_EVAL_BINARY_METRICS or m_base in observed_metric_bases) and m_base not in present_bases:
+                                result_issue = "metric_absent"
+                                break
+
+        if result_issue is not None:
+            reasons.insert(0, result_issue)
+
+        # Evaluate values of all discovered/requested metrics on this task
+        cfg_obj = configs.get(cfg_key) if cfg_key is not None else None
+        task_has_invalid = False
+        valid_binary_metrics_for_samples: list[tuple[str, str, str, float]] = []
+        for met in task_metrics:
+            checked_metrics_seen.add(met)
+            score_base, sep, filter_tag = met.partition(",")
+            if sep != "," or not score_base or not filter_tag:
+                invalid_values.append({"task": task_name, "metric": met, "value": repr(slot.get(met) if slot else None)})
+                if "invalid_metric_key" not in reasons:
+                    reasons.append("invalid_metric_key")
+                task_has_invalid = True
+                continue
+            is_known_binary = score_base in LM_EVAL_BINARY_METRICS
+            raw_val = slot[met]  # type: ignore[index]
+            if not _is_finite_number(raw_val):
+                invalid_values.append({"task": task_name, "metric": met, "value": repr(raw_val)})
+                if "non_finite_metric" not in reasons:
+                    reasons.append("non_finite_metric")
+                task_has_invalid = True
+                continue
+            val = float(raw_val)
+            if is_known_binary and not (0.0 <= val <= 1.0):
+                invalid_values.append({"task": task_name, "metric": met, "value": repr(raw_val)})
+                if "out_of_domain_metric" not in reasons:
+                    reasons.append("out_of_domain_metric")
+                task_has_invalid = True
+                continue
+            if is_known_binary:
+                strict_bin = _supports_strict_binary_int_count(cfg_obj, score_base)
+                if eff is not None and strict_bin:
+                    binary_metrics_checked += 1
+                    nearest = round(val * eff)
+                    nearest_ratio = nearest / eff
+                    err = abs(val - nearest_ratio)
+                    if err > max_int_err:
+                        max_int_err = err
+                    if err > TOL:
+                        integer_count_mismatches.append({
+                            "task": task_name,
+                            "metric": met,
+                            "value": val,
+                            "effective_rows": eff,
+                            "nearest_count": nearest,
+                            "nearest_ratio": nearest_ratio,
+                            "abs_error": err,
+                        })
+                if strict_bin:
+                    valid_binary_metrics_for_samples.append((met, score_base, filter_tag, val))
+
+        # Optional --samples verification in standalone mode
+        sample_logged_by_metric: dict[str, int] = {}
+        in_json_artifact = (task_name not in group_keys) and (
+            (task_name in task_to_config_keys)
+            or (task_name in results)
+            or (lookup_key in n_samples)
+            or (lookup_key in task_hashes)
+            or (task_name in subtasks_map)
+        )
+        if check_samples and in_json_artifact and cfg_key is not None and cfg_key not in invalid_config_keys and eff is not None:
+            _need(task_hash_val is not None, f"missing task_hash for {cfg_key}")
+            hash_only_filters: list[str | None] = []
+            targets_for_samples: list[tuple[str, str, str, float | None]] = []
+
+            cfg_filters: list[str] = []
+            if isinstance(cfg_obj, dict) and isinstance(cfg_obj.get("filter_list"), list):
+                for f_entry in cfg_obj["filter_list"]:
+                    if isinstance(f_entry, dict) and isinstance(f_entry.get("name"), str) and f_entry["name"].strip():
+                        cfg_filters.append(f_entry["name"].strip())
+                    elif isinstance(f_entry, str) and f_entry.strip():
+                        cfg_filters.append(f_entry.strip())
+                cfg_filters = sorted(set(cfg_filters))
+
+            if metric is not None:
+                sb, _, ft = metric.partition(",")
+                targets_for_samples = [(metric, sb, ft, float(slot[metric]) if (isinstance(slot, dict) and metric in slot and _is_finite_number(slot[metric])) else None)]
+            elif valid_binary_metrics_for_samples:
+                targets_for_samples = [(m, sb, ft, v) for (m, sb, ft, v) in valid_binary_metrics_for_samples]
+            elif result_issue is not None:
+                # Per-task fallback for missing/alias-only/metric-absent tasks when --metric was not specified:
+                # only verify binary metric bits explicitly declared for THIS task in configs[cfg_key].metric_list
+                # and compatible with strict per-doc {0, 1} counting; otherwise fall back to hash-chain + unique doc_ids.
+                strict_declared_bases: list[str] = []
+                if isinstance(cfg_obj, dict) and isinstance(cfg_obj.get("metric_list"), list):
+                    declared_bases = sorted({
+                        m_entry["metric"].strip()
+                        for m_entry in cfg_obj["metric_list"]
+                        if isinstance(m_entry, dict)
+                        and isinstance(m_entry.get("metric"), str)
+                        and m_entry["metric"].strip()
+                    })
+                    strict_declared_bases = [
+                        sb
+                        for sb in declared_bases
+                        if sb in LM_EVAL_BINARY_METRICS and _supports_strict_binary_int_count(cfg_obj, sb)
+                    ]
+
+                if strict_declared_bases:
+                    for sb in strict_declared_bases:
+                        task_sb_fts = sorted({
+                            m.partition(",")[2]
+                            for m in task_metrics
+                            if m.partition(",")[0] == sb and m.partition(",")[2]
+                        })
+                        fts = cfg_filters or task_sb_fts or ["none"]
+                        for ft in fts:
+                            targets_for_samples.append((f"{sb},{ft}", sb, ft, None))
+                else:
+                    task_fts = sorted({m.partition(",")[2] for m in task_metrics if "," in m and m.partition(",")[2]})
+                    if cfg_filters:
+                        hash_only_filters = list(cfg_filters)
+                    elif task_fts:
+                        hash_only_filters = list(task_fts)
+                    else:
+                        hash_only_filters = [None]
+            else:
+                # Task has valid continuous/non-strict-binary metrics only (or invalid values): verify task_hash chain + doc count
+                task_fts = sorted({m.partition(",")[2] for m in task_metrics if "," in m and m.partition(",")[2]})
+                if task_fts:
+                    hash_only_filters = list(task_fts)
+                elif cfg_filters:
+                    hash_only_filters = list(cfg_filters)
+                else:
+                    hash_only_filters = [None]
+
+            sample_tasks_verified += 1
+            sample_rows_verified += eff
+            for met, sb, ft, expected_val in targets_for_samples:
+                s_info = _verify_lm_eval_samples(path, cfg_key, ft, sb, eff, task_hash_val, samples_dir)
+                sample_logged_by_metric[met] = s_info["correct"]
+                bucket = samples_by_metric.setdefault(met, {"total_correct": 0, "total_rows": 0, "tasks": 0})
+                bucket["total_correct"] += s_info["correct"]
+                bucket["total_rows"] += s_info["rows"]
+                bucket["tasks"] += 1
+                if expected_val is not None:
+                    expected_acc = s_info["correct"] / eff
+                    _need(
+                        _close(expected_val, expected_acc),
+                        f"{task_name} ({met}): logged score {expected_val} != sample bits {expected_acc}",
+                    )
+            for ft in hash_only_filters:
+                _verify_lm_eval_samples(path, cfg_key, ft, None, eff, task_hash_val, samples_dir)
+
+        if reasons:
+            entry: dict[str, Any] = {
+                "task": task_name,
+                "config_key": cfg_key,
+                "effective_rows": eff,
+                "reason": reasons[0],
+                "reasons": reasons,
+            }
+            if sample_logged_by_metric:
+                if len(sample_logged_by_metric) == 1:
+                    entry["logged_correct"] = next(iter(sample_logged_by_metric.values()))
+                else:
+                    entry["logged_correct_by_metric"] = sample_logged_by_metric
+            missing_tasks.append(entry)
+        elif not task_has_invalid:
+            scored_tasks += 1
+            if eff is not None:
+                scored_rows += eff
+
+    metrics_list = [metric] if metric is not None else sorted(checked_metrics_seen)
+    status = "ok"
+    if missing_tasks or invalid_values or scored_tasks == 0:
+        status = "incomplete"
+    elif integer_count_mismatches:
+        status = "mismatch"
+    elif renamed_configs:
+        status = "renamed_keys"
+
+    report: dict[str, Any] = {
+        "format": "lm-eval",
+        "mode": "standalone",
+        "file": str(path),
+        "model": obj.get("model_name") or path.parent.name,
+        "git_hash": obj.get("git_hash"),
+        "group": None,
+        "metric": metric if metric is not None else (metrics_list[0] if len(metrics_list) == 1 else None),
+        "metrics_checked": metrics_list,
+        "status": status,
+        "declared_tasks": len(all_tasks),
+        "scored_tasks": scored_tasks,
+        "missing_tasks_count": len(missing_tasks),
+        "declared_rows": declared_rows,
+        "scored_rows": scored_rows,
+        "binary_metrics_checked": binary_metrics_checked,
+        "max_integer_count_error": max_int_err,
+        "missing": missing_tasks,
+        "renamed_configs": renamed_configs,
+        "invalid_values": invalid_values,
+        "integer_count_mismatches": integer_count_mismatches,
+        "sample_roster_checked": roster_checked,
+        "sample_roster_count": len(roster_keys),
+        "expected_tasks_checked": expected_tasks_list is not None,
+        "expected_tasks_count": len(expected_tasks_list) if expected_tasks_list is not None else 0,
+    }
+    if check_samples:
+        sv_out: dict[str, Any] = {
+            "verification_scope": (
+                "task_hash_chain_and_logged_metric_bits"
+                if samples_by_metric
+                else "task_hash_chain_and_doc_ids"
+            ),
+            "tasks_verified": sample_tasks_verified,
+            "total_rows": sample_rows_verified,
+            "by_metric": samples_by_metric,
+        }
+        if len(samples_by_metric) == 1:
+            only = next(iter(samples_by_metric.values()))
+            sv_out["total_correct"] = only["total_correct"]
+            sv_out["repaired_row_mean"] = (only["total_correct"] / only["total_rows"]) if only["total_rows"] > 0 else None
+        report["samples_verified"] = sv_out
+    return [report]
 
 
 def audit_lm_eval_file(
@@ -300,13 +864,22 @@ def audit_lm_eval_file(
     metric: str | None = None,
     check_samples: bool = False,
     samples_dir: Path | None = None,
+    standalone: bool = False,
+    expected_tasks: Sequence[str] | str | Path | None = None,
+    check_sample_roster: bool = False,
+    sample_roster_keys: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Audit one lm-evaluation-harness results JSON (flat or recursively nested groups)."""
+    """Audit one lm-evaluation-harness results JSON (grouped or standalone group-less)."""
+    if standalone and group is not None:
+        raise ValueError("--standalone cannot be combined with --group")
+    expected_tasks_list = _parse_expected_tasks(expected_tasks)
+
     path = Path(path)
     obj = _parse_json_object(path.read_text(encoding="utf-8-sig"))
     results = obj.get("results")
     subtasks_map = obj.get("group_subtasks")
-    groups_map = obj.get("groups", {})
+    raw_groups = obj.get("groups")
+    groups_map = {} if raw_groups is None else raw_groups
     configs = obj.get("configs", {})
     n_samples = obj.get("n-samples", {})
     task_hashes = obj.get("task_hashes", {})
@@ -316,6 +889,28 @@ def audit_lm_eval_file(
     _need(isinstance(n_samples, dict), "missing n-samples map")
     _need(isinstance(task_hashes, dict), "invalid task_hashes map")
 
+    non_empty_groups = sorted(
+        k for k, v in subtasks_map.items() if isinstance(v, list) and len(v) > 0
+    )
+
+    if standalone or (group is None and not non_empty_groups):
+        return _audit_lm_eval_standalone(
+            path,
+            obj,
+            results,
+            subtasks_map,
+            groups_map,
+            configs,
+            n_samples,
+            task_hashes,
+            metric=metric,
+            check_samples=check_samples,
+            samples_dir=samples_dir,
+            expected_tasks_list=expected_tasks_list,
+            check_sample_roster=check_sample_roster,
+            sample_roster_keys=sample_roster_keys,
+        )
+
     task_to_config_keys: dict[str, list[str]] = defaultdict(list)
     for cfg_key, cfg in configs.items():
         if isinstance(cfg, dict) and isinstance(cfg.get("task"), str):
@@ -324,17 +919,68 @@ def audit_lm_eval_file(
     if group is not None:
         target_groups = [group]
     else:
-        # Ignore empty group_subtasks entries (historical standalone-task placeholders)
-        target_groups = sorted(
-            k for k, v in subtasks_map.items() if isinstance(v, list) and len(v) > 0
-        )
+        target_groups = non_empty_groups
     _need(bool(target_groups), "no non-empty groups found in group_subtasks")
 
-    reports: list[dict[str, Any]] = []
+    roster_keys_set: set[str] | None = None
+    if sample_roster_keys is not None:
+        roster_list = []
+        for k in sample_roster_keys:
+            _need(isinstance(k, str) and bool(k.strip()), f"invalid sample roster key: {k!r}")
+            roster_list.append(k.strip())
+        _need(bool(roster_list), "sample_roster_keys must not be empty when provided")
+        roster_keys_set = set(roster_list)
+    elif check_sample_roster:
+        roster_keys_set = set(_discover_sample_roster_keys(path, samples_dir=samples_dir))
+
+    group_leaves_cache: dict[str, tuple[list[str], bool, int, list[str]]] = {}
+    audited_leaf_tasks: set[str] = set()
+    audited_leaf_cfg_keys: set[str] = set()
     for grp in target_groups:
         _need(grp in subtasks_map, f"group {grp!r} not in group_subtasks")
         _need(grp in results, f"group {grp!r} not in results")
-        leaf_members, is_nested, nesting_depth, dup_leaves = _resolve_leaf_tasks(grp, subtasks_map)
+        resolved = _resolve_leaf_tasks(grp, subtasks_map)
+        group_leaves_cache[grp] = resolved
+        for lt in resolved[0]:
+            audited_leaf_tasks.add(lt)
+            cfgs = task_to_config_keys.get(lt, [])
+            audited_leaf_cfg_keys.update(cfgs if cfgs else [lt])
+
+    group_keys: set[str] = set(non_empty_groups) | set(groups_map.keys())
+    all_non_empty_leaf_tasks: set[str] = set(audited_leaf_tasks)
+    all_non_empty_leaf_cfg_keys: set[str] = set(audited_leaf_cfg_keys)
+    if roster_keys_set is not None and group is not None:
+        for other_grp in non_empty_groups:
+            if other_grp in group_leaves_cache:
+                continue
+            other_leaves, _, _, _ = _resolve_leaf_tasks(other_grp, subtasks_map)
+            for lt in other_leaves:
+                all_non_empty_leaf_tasks.add(lt)
+                cfgs = task_to_config_keys.get(lt, [])
+                all_non_empty_leaf_cfg_keys.update(cfgs if cfgs else [lt])
+
+    sa_configs: dict[str, Any] = {}
+    sa_results: dict[str, Any] = {}
+    sa_n_samples: dict[str, Any] = {}
+    sa_task_hashes: dict[str, Any] = {}
+    sa_subtasks_map: dict[str, Any] = {}
+    has_standalone_slice = False
+    if group is None:
+        grouped_owned_keys = group_keys | audited_leaf_tasks | audited_leaf_cfg_keys
+        sa_configs = {k: v for k, v in configs.items() if k not in grouped_owned_keys}
+        sa_results = {k: v for k, v in results.items() if k not in grouped_owned_keys}
+        sa_n_samples = {k: v for k, v in n_samples.items() if k not in grouped_owned_keys}
+        sa_task_hashes = {k: v for k, v in task_hashes.items() if k not in grouped_owned_keys}
+        sa_subtasks_map = {
+            k: v
+            for k, v in subtasks_map.items()
+            if isinstance(v, list) and len(v) == 0 and k not in grouped_owned_keys
+        }
+        has_standalone_slice = bool(sa_configs or sa_results or sa_n_samples or sa_task_hashes or sa_subtasks_map)
+
+    reports: list[dict[str, Any]] = []
+    for grp in target_groups:
+        leaf_members, is_nested, nesting_depth, dup_leaves = group_leaves_cache[grp]
 
         group_slot = results[grp]
         _need(isinstance(group_slot, dict), f"group {grp!r} results entry is not an object")
@@ -443,6 +1089,31 @@ def audit_lm_eval_file(
                         if not any(_close(c_pub, rv) for rv in c_recomp):
                             invalid_child_groups.append({"group": dg, "published": c_pub, "reason": "child_group_aggregate_mismatch"})
 
+            def _record_missing(entry: dict[str, Any]) -> None:
+                new_reasons: list[str] = list(
+                    entry.get("reasons") or ([entry["reason"]] if entry.get("reason") else [])
+                )
+                for existing in missing_tasks:
+                    if existing.get("task") == entry.get("task"):
+                        merged = list(
+                            existing.get("reasons") or ([existing["reason"]] if existing.get("reason") else [])
+                        )
+                        for r_item in new_reasons:
+                            if r_item not in merged:
+                                merged.append(r_item)
+                        if merged:
+                            existing["reason"] = merged[0]
+                            if len(merged) > 1 or "reasons" in existing or "reasons" in entry:
+                                existing["reasons"] = merged
+                        if existing.get("config_key") is None and entry.get("config_key") is not None:
+                            existing["config_key"] = entry["config_key"]
+                        if existing.get("effective_rows") is None and entry.get("effective_rows") is not None:
+                            existing["effective_rows"] = entry["effective_rows"]
+                        if "logged_correct" not in existing and "logged_correct" in entry:
+                            existing["logged_correct"] = entry["logged_correct"]
+                        return
+                missing_tasks.append(entry)
+
             for task_name in leaf_members:
                 cfg_keys = task_to_config_keys.get(task_name, [])
                 _need(len(cfg_keys) == 1, f"{task_name}: expected 1 config key, got {len(cfg_keys)}")
@@ -473,6 +1144,12 @@ def audit_lm_eval_file(
                     confirmed_correct += sample_info["correct"]
                     repaired_by_leaf[task_name] = sample_info["correct"] / eff
 
+                missing_sample = roster_keys_set is not None and cfg_key not in roster_keys_set
+                missing_task_hash = (
+                    roster_keys_set is not None
+                    and not (isinstance(task_hashes.get(cfg_key), str) and bool(task_hashes[cfg_key].strip()))
+                )
+
                 if slot is None or met not in slot:
                     if slot is None:
                         reason = "absent_from_results"
@@ -486,30 +1163,53 @@ def audit_lm_eval_file(
                         "effective_rows": eff,
                         "reason": reason,
                     }
+                    miss_reasons = [reason]
+                    if missing_sample:
+                        miss_reasons.append("missing_sample_file")
+                    if missing_task_hash:
+                        miss_reasons.append("absent_from_task_hashes")
+                    if len(miss_reasons) > 1:
+                        entry["reasons"] = miss_reasons
                     if sample_info is not None:
                         entry["logged_correct"] = sample_info["correct"]
                         missing_logged_correct += sample_info["correct"]
-                    missing_tasks.append(entry)
+                    _record_missing(entry)
                     continue
 
                 raw_val = slot[met]
                 if not _is_finite_number(raw_val):
                     invalid_values.append({"task": task_name, "value": repr(raw_val)})
-                    missing_tasks.append({
+                    entry_nf: dict[str, Any] = {
                         "task": task_name,
                         "config_key": cfg_key,
                         "effective_rows": eff,
                         "reason": "non_finite_metric",
-                    })
+                    }
+                    nf_reasons = ["non_finite_metric"]
+                    if missing_sample:
+                        nf_reasons.append("missing_sample_file")
+                    if missing_task_hash:
+                        nf_reasons.append("absent_from_task_hashes")
+                    if len(nf_reasons) > 1:
+                        entry_nf["reasons"] = nf_reasons
+                    _record_missing(entry_nf)
                     continue
                 if is_known_binary and not (0.0 <= float(raw_val) <= 1.0):
                     invalid_values.append({"task": task_name, "value": repr(raw_val)})
-                    missing_tasks.append({
+                    entry_ood: dict[str, Any] = {
                         "task": task_name,
                         "config_key": cfg_key,
                         "effective_rows": eff,
                         "reason": "out_of_domain_metric",
-                    })
+                    }
+                    ood_reasons = ["out_of_domain_metric"]
+                    if missing_sample:
+                        ood_reasons.append("missing_sample_file")
+                    if missing_task_hash:
+                        ood_reasons.append("absent_from_task_hashes")
+                    if len(ood_reasons) > 1:
+                        entry_ood["reasons"] = ood_reasons
+                    _record_missing(entry_ood)
                     continue
 
                 val = float(raw_val)
@@ -520,6 +1220,207 @@ def audit_lm_eval_file(
                 covered_rows += eff
                 available_scores.append(val)
                 weighted_scores.append(val * eff)
+
+                if missing_sample or missing_task_hash:
+                    roster_reasons: list[str] = []
+                    if missing_sample:
+                        roster_reasons.append("missing_sample_file")
+                    if missing_task_hash:
+                        roster_reasons.append("absent_from_task_hashes")
+                    entry_roster: dict[str, Any] = {
+                        "task": task_name,
+                        "config_key": cfg_key,
+                        "effective_rows": eff,
+                        "reason": roster_reasons[0],
+                    }
+                    if len(roster_reasons) > 1:
+                        entry_roster["reasons"] = roster_reasons
+                    _record_missing(entry_roster)
+
+            if roster_keys_set is not None and not (group is None and has_standalone_slice):
+                current_leaf_cfg_keys: set[str] = set()
+                for lt in leaf_members:
+                    cfgs = task_to_config_keys.get(lt, [])
+                    current_leaf_cfg_keys.update(cfgs if cfgs else [lt])
+
+                if group is not None:
+                    for sa_cfg_key in sorted(configs.keys()):
+                        if sa_cfg_key in all_non_empty_leaf_cfg_keys or sa_cfg_key in group_keys:
+                            continue
+                        if sa_cfg_key in roster_keys_set:
+                            continue
+                        sa_cfg = configs.get(sa_cfg_key)
+                        sa_task = (
+                            sa_cfg["task"]
+                            if isinstance(sa_cfg, dict) and isinstance(sa_cfg.get("task"), str) and sa_cfg["task"].strip()
+                            else sa_cfg_key
+                        )
+                        ns_sa = n_samples.get(sa_cfg_key)
+                        eff_sa = ns_sa.get("effective") if isinstance(ns_sa, dict) else None
+                        _record_missing({
+                            "task": sa_task,
+                            "config_key": sa_cfg_key,
+                            "effective_rows": eff_sa if (type(eff_sa) is int and eff_sa > 0) else None,
+                            "reason": "missing_sample_file",
+                        })
+                    sa_unconfigured_keys = (
+                        {
+                            k for k, v in subtasks_map.items()
+                            if isinstance(v, list) and len(v) == 0
+                        }
+                        | set(results.keys())
+                        | set(n_samples.keys())
+                        | set(task_hashes.keys())
+                    ) - (
+                        all_non_empty_leaf_tasks
+                        | all_non_empty_leaf_cfg_keys
+                        | group_keys
+                        | set(configs.keys())
+                        | set(task_to_config_keys.keys())
+                    )
+                    for sa_key in sorted(sa_unconfigured_keys):
+                        if sa_key in roster_keys_set:
+                            continue
+                        ns_sa = n_samples.get(sa_key)
+                        eff_sa = ns_sa.get("effective") if isinstance(ns_sa, dict) else None
+                        _record_missing({
+                            "task": sa_key,
+                            "config_key": None,
+                            "effective_rows": eff_sa if (type(eff_sa) is int and eff_sa > 0) else None,
+                            "reason": "missing_sample_file",
+                        })
+
+                for rk in sorted(roster_keys_set):
+                    if group is None:
+                        if rk in audited_leaf_cfg_keys:
+                            continue
+                    elif rk in current_leaf_cfg_keys:
+                        continue
+
+                    in_configs = (
+                        rk in configs
+                        and isinstance(configs.get(rk), dict)
+                        and isinstance(configs[rk].get("task"), str)
+                        and bool(configs[rk]["task"].strip())
+                    )
+                    rk_task = configs[rk]["task"] if in_configs else rk
+                    slot_rk = results.get(rk_task)
+                    if slot_rk is not None and not isinstance(slot_rk, dict):
+                        raise ValueError(f"results[{rk_task!r}] is not an object")
+                    rk_metric_keys = (
+                        [k for k in slot_rk.keys() if "," in k and "_stderr," not in k]
+                        if isinstance(slot_rk, dict)
+                        else []
+                    )
+                    rk_has_non_finite = False
+                    rk_has_out_of_domain = False
+                    rk_has_invalid_key = False
+                    if isinstance(slot_rk, dict):
+                        for mk in rk_metric_keys:
+                            sb_rk, sep_rk, ft_rk = mk.partition(",")
+                            if sep_rk != "," or not sb_rk or not ft_rk:
+                                rk_has_invalid_key = True
+                                continue
+                            raw_v = slot_rk[mk]
+                            if not _is_finite_number(raw_v):
+                                rk_has_non_finite = True
+                            elif sb_rk in LM_EVAL_BINARY_METRICS and not (0.0 <= float(raw_v) <= 1.0):
+                                rk_has_out_of_domain = True
+                    in_results = bool(rk_metric_keys) and not rk_has_non_finite and not rk_has_out_of_domain
+                    if rk_has_invalid_key:
+                        in_results = False
+                    if in_results and in_configs:
+                        mlist_rk = configs[rk].get("metric_list")
+                        if isinstance(mlist_rk, list):
+                            present_bases_rk = {k.partition(",")[0] for k in rk_metric_keys}
+                            for m_entry in mlist_rk:
+                                if isinstance(m_entry, dict) and isinstance(m_entry.get("metric"), str):
+                                    m_base = m_entry["metric"]
+                                    if m_base in LM_EVAL_BINARY_METRICS and m_base not in present_bases_rk:
+                                        in_results = False
+                                        break
+                    ns_rk = n_samples.get(rk)
+                    eff_rk = ns_rk.get("effective") if isinstance(ns_rk, dict) else None
+                    in_n_samples = type(eff_rk) is int and eff_rk > 0
+                    th_rk = task_hashes.get(rk)
+                    in_task_hashes = isinstance(th_rk, str) and bool(th_rk.strip())
+                    in_any_group = rk in all_non_empty_leaf_cfg_keys
+                    is_declared_standalone = (
+                        rk not in group_keys
+                        and rk_task not in group_keys
+                        and not in_any_group
+                        and (
+                            (group is not None and (in_configs or rk_task in results or rk in n_samples or rk in task_hashes))
+                            or (isinstance(subtasks_map.get(rk_task), list) and len(subtasks_map[rk_task]) == 0)
+                            or (isinstance(subtasks_map.get(rk), list) and len(subtasks_map[rk]) == 0)
+                        )
+                    )
+
+                    if (
+                        (is_declared_standalone or (group is not None and in_any_group))
+                        and in_configs
+                        and in_results
+                        and in_n_samples
+                        and in_task_hashes
+                    ):
+                        continue
+
+                    rk_reasons: list[str] = []
+                    if slot_rk is None:
+                        rk_reasons.append("absent_from_results")
+                    elif set(slot_rk.keys()) == {"alias"}:
+                        rk_reasons.append("alias_only")
+                    elif rk_has_invalid_key:
+                        rk_reasons.append("invalid_metric_key")
+                    elif rk_has_non_finite:
+                        rk_reasons.append("non_finite_metric")
+                    elif rk_has_out_of_domain:
+                        rk_reasons.append("out_of_domain_metric")
+                    elif not in_results:
+                        rk_reasons.append("metric_absent")
+                    if not in_configs:
+                        rk_reasons.append("absent_from_configs")
+                    if not in_n_samples:
+                        rk_reasons.append("absent_from_n_samples")
+                    if not in_task_hashes:
+                        rk_reasons.append("absent_from_task_hashes")
+                    if not in_any_group and not is_declared_standalone:
+                        rk_reasons.append("absent_from_group_subtasks")
+
+                    _record_missing({
+                        "task": rk_task,
+                        "config_key": rk if in_configs else None,
+                        "effective_rows": eff_rk if in_n_samples else None,
+                        "reason": rk_reasons[0] if rk_reasons else "unaccounted_sample_file",
+                        "reasons": rk_reasons if rk_reasons else ["unaccounted_sample_file"],
+                    })
+
+            if expected_tasks_list is not None and not (group is None and has_standalone_slice):
+                leaf_set = (
+                    audited_leaf_tasks
+                    if (group is None and len(target_groups) > 1)
+                    else set(leaf_members)
+                )
+                for et in expected_tasks_list:
+                    if et not in leaf_set:
+                        et_cfgs = task_to_config_keys.get(et, [])
+                        et_cfg = et_cfgs[0] if len(et_cfgs) == 1 else None
+                        et_eff = (
+                            n_samples[et_cfg].get("effective")
+                            if (
+                                et_cfg is not None
+                                and isinstance(n_samples.get(et_cfg), dict)
+                                and type(n_samples[et_cfg].get("effective")) is int
+                                and n_samples[et_cfg].get("effective") > 0
+                            )
+                            else None
+                        )
+                        _record_missing({
+                            "task": et,
+                            "config_key": et_cfg,
+                            "effective_rows": et_eff,
+                            "reason": "absent_from_group_subtasks",
+                        })
 
             recomputed: dict[str, float] = {}
             if covered_rows > 0:
@@ -555,6 +1456,7 @@ def audit_lm_eval_file(
 
             report: dict[str, Any] = {
                 "format": "lm-eval",
+                "mode": "grouped",
                 "file": str(path),
                 "model": obj.get("model_name") or path.parent.name,
                 "git_hash": obj.get("git_hash"),
@@ -578,8 +1480,10 @@ def audit_lm_eval_file(
                 "missing": missing_tasks,
                 "renamed_configs": renamed_configs,
                 "invalid_values": invalid_values,
+                "sample_roster_checked": roster_keys_set is not None,
+                "expected_tasks_checked": expected_tasks_list is not None,
             }
-            if missing_tasks and is_known_binary and declared_rows > 0:
+            if missing_tasks and is_known_binary and declared_rows > covered_rows:
                 lo = math.fsum(weighted_scores) / declared_rows
                 hi = (math.fsum(weighted_scores) + (declared_rows - covered_rows)) / declared_rows
                 report["possible_row_mean_bounds"] = [lo, hi]
@@ -625,6 +1529,35 @@ def audit_lm_eval_file(
                     "delta_pp": delta_pp,
                 }
             reports.append(report)
+
+    if group is None and has_standalone_slice:
+        sa_expected: list[str] | None = None
+        if expected_tasks_list is not None:
+            rem_expected = [et for et in expected_tasks_list if et not in audited_leaf_tasks]
+            sa_expected = rem_expected if rem_expected else None
+        sa_roster: list[str] | None = None
+        if roster_keys_set is not None:
+            sa_roster = sorted(rk for rk in roster_keys_set if rk not in audited_leaf_cfg_keys)
+        reports.extend(
+            _audit_lm_eval_standalone(
+                path,
+                obj,
+                sa_results,
+                sa_subtasks_map,
+                {},
+                sa_configs,
+                sa_n_samples,
+                sa_task_hashes,
+                metric=metric,
+                check_samples=check_samples,
+                samples_dir=samples_dir,
+                expected_tasks_list=sa_expected,
+                check_sample_roster=False,
+                sample_roster_keys=sa_roster,
+                _allow_empty_sample_roster=True,
+                _force_require_task_hashes=bool(task_hashes),
+            )
+        )
 
     return reports
 
@@ -1118,11 +2051,17 @@ def audit_path(
     check_samples: bool = False,
     samples_dir: Path | None = None,
     require_predictions: bool = False,
+    standalone: bool = False,
+    expected_tasks: Sequence[str] | str | Path | None = None,
+    check_sample_roster: bool = False,
+    sample_roster_keys: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Audit a single result file or directory of runs across supported harness formats."""
     path = Path(path)
-    if samples_dir is not None and not check_samples:
-        raise ValueError("--samples-dir requires --samples")
+    if samples_dir is not None and not (check_samples or check_sample_roster):
+        raise ValueError("--samples-dir requires --samples or --check-sample-roster")
+    if standalone and group is not None:
+        raise ValueError("--standalone cannot be combined with --group")
 
     fmt = detect_format(path)
     if fmt == "unknown":
@@ -1133,6 +2072,12 @@ def audit_path(
             raise ValueError(f"--samples is only supported for lm-eval artifacts, not {fmt}")
         if group is not None or metric is not None:
             raise ValueError(f"--group and --metric are only supported for lm-eval artifacts, not {fmt}")
+        if standalone:
+            raise ValueError(f"--standalone is only supported for lm-eval artifacts, not {fmt}")
+        if expected_tasks is not None:
+            raise ValueError(f"--expected-tasks is only supported for lm-eval artifacts, not {fmt}")
+        if check_sample_roster or sample_roster_keys is not None:
+            raise ValueError(f"--check-sample-roster is only supported for lm-eval artifacts, not {fmt}")
     if fmt != "olmes" and require_predictions:
         raise ValueError(f"--require-predictions is only supported for OLMES artifacts, not {fmt}")
 
@@ -1155,7 +2100,17 @@ def audit_path(
             c = _classify_json_file(jf)
             if c == "lm-eval":
                 reports.extend(
-                    audit_lm_eval_file(jf, group=group, metric=metric, check_samples=check_samples, samples_dir=samples_dir)
+                    audit_lm_eval_file(
+                        jf,
+                        group=group,
+                        metric=metric,
+                        check_samples=check_samples,
+                        samples_dir=samples_dir,
+                        standalone=standalone,
+                        expected_tasks=expected_tasks,
+                        check_sample_roster=check_sample_roster,
+                        sample_roster_keys=sample_roster_keys,
+                    )
                 )
             elif c == "other_json":
                 skipped_other_json.append(str(jf))

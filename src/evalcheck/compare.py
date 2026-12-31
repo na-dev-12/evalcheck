@@ -797,6 +797,7 @@ def compare_rollouts(
     mcnemar_report: dict[str, Any] | None = None
     prompt_level_report: dict[str, Any] | None = None
     clustered_report: dict[str, Any] | None = None
+    group_breakdown: list[dict[str, Any]] | None = None
 
     delta_frac_primary: Fraction | None = None
     delta_frac_accuracy: Fraction | None = None
@@ -954,11 +955,55 @@ def compare_rollouts(
             if group_field is not None:
                 g_deltas: dict[str, Fraction] = defaultdict(Fraction)
                 g_weights: dict[str, Fraction] = defaultdict(Fraction)
+                g_sum_a: dict[str, Fraction] = defaultdict(Fraction)
+                g_sum_b: dict[str, Fraction] = defaultdict(Fraction)
+                g_prompts: dict[str, set[str]] = defaultdict(set)
+                g_repairs: dict[str, int] = defaultdict(int)
+                g_regressions: dict[str, int] = defaultdict(int)
+                g_ww: dict[str, int] = defaultdict(int)
                 for ra, rb in matched_row_pairs:
                     assert ra.group is not None and ra.score is not None and rb.score is not None
-                    g_deltas[ra.group] += rb.score - ra.score
-                    g_weights[ra.group] += Fraction(1)
+                    g = ra.group
+                    g_deltas[g] += rb.score - ra.score
+                    g_weights[g] += Fraction(1)
+                    g_sum_a[g] += ra.score
+                    g_sum_b[g] += rb.score
+                    g_prompts[g].add(ra.prompt_id)
+                    if both_binary:
+                        if ra.score == 0 and rb.score == 1:
+                            g_repairs[g] += 1
+                        elif ra.score == 1 and rb.score == 0:
+                            g_regressions[g] += 1
+                        elif (
+                            ra.score == 0
+                            and rb.score == 0
+                            and ra.prediction is not None
+                            and rb.prediction is not None
+                            and ra.prediction != rb.prediction
+                        ):
+                            g_ww[g] += 1
                 g_names = sorted(g_deltas)
+                group_breakdown = []
+                for g in g_names:
+                    gw = g_weights[g]
+                    ga = float(g_sum_a[g] / gw)
+                    gb = float(g_sum_b[g] / gw)
+                    gd = float(g_deltas[g] / gw)
+                    gb_entry: dict[str, Any] = {
+                        "group": g,
+                        "prompts": len(g_prompts[g]),
+                        "items": int(gw),
+                        "run_a_rate": ga,
+                        "run_b_rate": gb,
+                        "delta": gd,
+                        "delta_pp": gd * 100.0,
+                    }
+                    if both_binary:
+                        gb_entry["repairs"] = g_repairs[g]
+                        gb_entry["regressions"] = g_regressions[g]
+                        gb_entry["wrong_a_to_wrong_b"] = g_ww[g]
+                        gb_entry["churn_rate"] = (g_repairs[g] + g_regressions[g] + g_ww[g]) / int(gw)
+                    group_breakdown.append(gb_entry)
                 cl = _ratio_cluster_stats(
                     [g_deltas[g] for g in g_names],
                     [g_weights[g] for g in g_names],
@@ -1070,11 +1115,40 @@ def compare_rollouts(
             if group_field is not None:
                 g_deltas = defaultdict(Fraction)
                 g_weights = defaultdict(Fraction)
-                for pid, pd in zip(matched_prompt_ids, p_rate_deltas):
+                g_sum_a = defaultdict(Fraction)
+                g_sum_b = defaultdict(Fraction)
+                g_rows_a: dict[str, int] = defaultdict(int)
+                g_rows_b: dict[str, int] = defaultdict(int)
+                for pid, pd, pa_r, pb_r, p_entry in zip(
+                    matched_prompt_ids, p_rate_deltas, macro_rates_a, macro_rates_b, prompt_rows_summary
+                ):
                     g = run_a.prompt_groups[pid]
                     g_deltas[g] += pd
                     g_weights[g] += Fraction(1)
+                    g_sum_a[g] += pa_r
+                    g_sum_b[g] += pb_r
+                    g_rows_a[g] += int(p_entry["rollouts_a"])
+                    g_rows_b[g] += int(p_entry["rollouts_b"])
                 g_names = sorted(g_deltas)
+                group_breakdown = []
+                for g in g_names:
+                    gw = g_weights[g]
+                    ga = float(g_sum_a[g] / gw)
+                    gb = float(g_sum_b[g] / gw)
+                    gd = float(g_deltas[g] / gw)
+                    ra_g = g_rows_a[g]
+                    rb_g = g_rows_b[g]
+                    group_breakdown.append({
+                        "group": g,
+                        "prompts": int(gw),
+                        "items": int(gw),
+                        "rollouts_a": ra_g,
+                        "rollouts_b": rb_g,
+                        "run_a_rate": ga,
+                        "run_b_rate": gb,
+                        "delta": gd,
+                        "delta_pp": gd * 100.0,
+                    })
                 cl = _ratio_cluster_stats(
                     [g_deltas[g] for g in g_names],
                     [g_weights[g] for g in g_names],
@@ -1359,6 +1433,8 @@ def compare_rollouts(
     }
     if tokens_report is not None:
         report["tokens"] = tokens_report
+    if group_breakdown is not None:
+        report["group_breakdown"] = group_breakdown
     return report
 
 

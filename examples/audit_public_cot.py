@@ -31,6 +31,8 @@ Reproducibility & provenance notes:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import email.utils
 import hashlib
 import io
 import json
@@ -47,6 +49,8 @@ import urllib.parse
 import urllib.request
 
 from evalcheck import __version__
+from evalcheck.compare import compare_rollouts
+from evalcheck.html_report import render_compare_html, write_html_report
 from evalcheck.rollout import _validate_rate, audit_rollouts
 
 DATASET_ID = "open-r1/details-open-r1_OpenR1-Distill-7B"
@@ -166,6 +170,71 @@ def is_inside_math_env(text: str, start: int, end: int) -> bool:
     return False
 
 
+def extract_p50_regex_first_answer(text: str, fallback_extracted: str | None) -> str | None:
+    """Apply the LightEval d3da6b9b priority-50 regex screen before falling back to post-</think> \\boxed{}.
+
+    Strips outer LaTeX math delimiters and inner \\boxed{} wrappers so cosmetic math
+    formatting differences are not miscounted as wrong-answer switches.
+    """
+    p50_hits = list(_CANDIDATE_P50_LATEX_RE.finditer(text))
+    if p50_hits:
+        raw_p50 = p50_hits[-1].group(1).strip()
+        p50_spans, p50_unclosed = find_all_boxed_spans(raw_p50)
+        if p50_spans and not p50_unclosed and p50_spans[-1][2] != "":
+            inner: str | None = p50_spans[-1][2]
+        else:
+            stripped = raw_p50
+            for lo, hi in (("$$", "$$"), ("\\[", "\\]"), ("\\(", "\\)"), ("$", "$")):
+                if stripped.startswith(lo) and stripped.endswith(hi) and len(stripped) > len(lo) + len(hi):
+                    stripped = stripped[len(lo) : -len(hi)].strip()
+                    break
+            inner = stripped or None
+    else:
+        inner = fallback_extracted
+    if inner is None:
+        return None
+    norm = normalize_aime_integer(inner)
+    return norm if norm is not None else inner
+
+
+def build_p50_vs_boxed_compare_rows(
+    row: dict[str, Any],
+    row_idx: int,
+    split_name: str,
+    records: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build exact per-rollout paired records comparing priority-50 regex-first vs clean post-</think> \\boxed{}."""
+    gold_norm = normalize_aime_integer(str(row["gold"][0]))
+    if gold_norm is None:
+        raise ValueError(f"row {row_idx}: gold answer is not a valid 0..999 AIME integer")
+    preds = row["predictions"]
+    if len(preds) != len(records):
+        raise ValueError(f"row {row_idx}: len(predictions)={len(preds)} != len(records)={len(records)}")
+
+    run_a: list[dict[str, Any]] = []
+    run_b: list[dict[str, Any]] = []
+    for rec, text in zip(records, preds):
+        ext_clean = rec["extracted"]
+        norm_clean = normalize_aime_integer(ext_clean)
+        pred_clean = norm_clean if norm_clean is not None else ext_clean
+        ok_clean = int(norm_clean == gold_norm) if norm_clean is not None else 0
+
+        pred_p50 = extract_p50_regex_first_answer(text, ext_clean)
+        norm_p50 = normalize_aime_integer(pred_p50)
+        ok_p50 = int(norm_p50 == gold_norm) if norm_p50 is not None else 0
+
+        base = {
+            "prompt_id": rec["prompt_id"],
+            "sample_id": rec["sample_id"],
+            "finish_reason": rec["finish_reason"],
+            "total_tokens": rec["total_tokens"],
+            "gold": gold_norm,
+        }
+        run_a.append({**base, "extracted": pred_p50, "correct": ok_p50})
+        run_b.append({**base, "extracted": pred_clean, "correct": ok_clean})
+    return run_a, run_b
+
+
 def classify_termination(
     cont_tokens: list[int],
     total_tokens: int,
@@ -182,6 +251,28 @@ def classify_termination(
     return "unknown"
 
 
+def _parse_retry_after(header_val: str | None, default_wait: float) -> float:
+    """Parse RFC 9110 Retry-After (integer/float delay-seconds or HTTP-date) without crashing."""
+    if not header_val:
+        return default_wait
+    raw = header_val.strip()
+    if not raw:
+        return default_wait
+    try:
+        secs = float(raw)
+        return max(0.0, secs) if math.isfinite(secs) else default_wait
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except (TypeError, ValueError, OverflowError):
+        return default_wait
+
+
 def _fetch_json(url: str, max_retries: int = 5) -> dict[str, Any]:
     for attempt in range(max_retries):
         req = urllib.request.Request(url, headers={"User-Agent": f"evalcheck-public-cot/{__version__}"})
@@ -190,8 +281,9 @@ def _fetch_json(url: str, max_retries: int = 5) -> dict[str, Any]:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
-                wait = int(exc.headers.get("Retry-After", 5 * (attempt + 1))) if exc.headers else 5 * (attempt + 1)
-                time.sleep(min(wait, 20))
+                raw_ra = exc.headers.get("Retry-After") if exc.headers else None
+                wait = _parse_retry_after(raw_ra, float(5 * (attempt + 1)))
+                time.sleep(min(wait, 20.0))
                 continue
             raise
     raise RuntimeError(f"failed to fetch {url} after {max_retries} retries")
@@ -489,12 +581,17 @@ def run_public_audit(
     max_truncation_rate: float | None = 0.02,
     max_parse_fail_rate: float | None = 0.05,
     out_jsonl: Path | None = None,
+    compare_dir: Path | None = None,
+    compare_html: Path | None = None,
     sleep_sec: float = 1.5,
     allow_unpinned: bool = False,
 ) -> dict[str, Any]:
     _validate_rate(max_truncation_rate, "max_truncation_rate")
     _validate_rate(max_parse_fail_rate, "max_parse_fail_rate")
     spec = SPLITS[split_name]
+    want_compare = compare_dir is not None or compare_html is not None
+    if want_compare and not spec["integer_gold"]:
+        raise ValueError(f"--compare-dir / --compare-html requires an integer-gold split (aime25 or aime24), got {split_name!r}")
     meta_before = _fetch_json(f"https://huggingface.co/api/datasets/{DATASET_ID}")
     live_sha = str(meta_before.get("sha", ""))
     if live_sha != PINNED_SHA and not allow_unpinned:
@@ -504,6 +601,8 @@ def run_public_audit(
         )
 
     all_records: list[dict[str, Any]] = []
+    compare_p50_records: list[dict[str, Any]] = []
+    compare_boxed_records: list[dict[str, Any]] = []
     prompt_metas: list[dict[str, Any]] = []
     seen_indices: set[int] = set()
 
@@ -538,6 +637,10 @@ def run_public_audit(
                 expect_k=spec["expect_k"],
             )
             all_records.extend(recs)
+            if want_compare:
+                p50_recs, bx_recs = build_p50_vs_boxed_compare_rows(item["row"], ridx, split_name, recs)
+                compare_p50_records.extend(p50_recs)
+                compare_boxed_records.extend(bx_recs)
             prompt_metas.append(pmeta)
         if offset + length < spec["prompts"] and sleep_sec > 0:
             time.sleep(sleep_sec)
@@ -659,6 +762,44 @@ def run_public_audit(
             "discrepant_prompts": discrepant,
         }
 
+        if want_compare:
+            p50_jsonl = "\n".join(json.dumps(r, ensure_ascii=True) for r in compare_p50_records) + "\n"
+            bx_jsonl = "\n".join(json.dumps(r, ensure_ascii=True) for r in compare_boxed_records) + "\n"
+            cmp_rollout = compare_rollouts(
+                io.StringIO(p50_jsonl),
+                io.StringIO(bx_jsonl),
+                run_a_label=f"{DATASET_ID} ({split_name}) priority-50 regex-first screen",
+                run_b_label=f"{DATASET_ID} ({split_name}) post-</think> 0..999 \\boxed{{}}",
+                top_n=10,
+            )
+            arch_prompt_rows = [
+                {"prompt_id": f"{split_name}_{m['row_idx']:03d}", "score": m["lighteval_count_on_grid"] / m["k"]}
+                for m in prompt_metas
+            ]
+            clean_prompt_rows = [
+                {"prompt_id": f"{split_name}_{m['row_idx']:03d}", "score": m["boxed_after_think_correct"] / m["k"]}
+                for m in prompt_metas
+            ]
+            arch_jsonl = "\n".join(json.dumps(r, ensure_ascii=True) for r in arch_prompt_rows) + "\n"
+            clean_p_jsonl = "\n".join(json.dumps(r, ensure_ascii=True) for r in clean_prompt_rows) + "\n"
+            cmp_archived = compare_rollouts(
+                io.StringIO(arch_jsonl),
+                io.StringIO(clean_p_jsonl),
+                run_a_label=f"{DATASET_ID} ({split_name}) archived {spec['lighteval_metric']} ({len(prompt_metas)} prompts)",
+                run_b_label=f"{DATASET_ID} ({split_name}) post-</think> 0..999 \\boxed{{}} ({len(prompt_metas)} prompts)",
+                top_n=10,
+            )
+            summary["paired_compare_p50_vs_boxed"] = cmp_rollout
+            summary["paired_compare_archived_prompt"] = cmp_archived
+            if compare_dir is not None:
+                cdir = Path(compare_dir)
+                _atomic_write_text(cdir / f"{split_name}_p50_regex_first.jsonl", p50_jsonl)
+                _atomic_write_text(cdir / f"{split_name}_post_think_boxed.jsonl", bx_jsonl)
+                _atomic_write_text(cdir / f"{split_name}_archived_prompt.jsonl", arch_jsonl)
+                _atomic_write_text(cdir / f"{split_name}_clean_prompt.jsonl", clean_p_jsonl)
+            if compare_html is not None:
+                write_html_report(Path(compare_html), render_compare_html(cmp_rollout))
+
     return summary
 
 
@@ -666,6 +807,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--split", choices=sorted(SPLITS.keys()), default="aime25", help="Benchmark split to audit")
     ap.add_argument("--out", type=Path, help="Optional path to save converted evalcheck rollout JSONL")
+    ap.add_argument(
+        "--compare-dir",
+        type=Path,
+        help="Optional directory to write paired JSONLs for `evalcheck compare` (priority-50 regex-first vs post-</think> \\boxed{}, plus prompt-level archived vs clean)",
+    )
+    ap.add_argument(
+        "--compare-html",
+        type=Path,
+        help="Optional path to write an interactive `evalcheck compare` HTML diff report (priority-50 regex-first vs post-</think> \\boxed{})",
+    )
     ap.add_argument("--max-truncation-rate", type=float, default=0.02, help="CI truncation threshold in [0, 1] (default: 0.02)")
     ap.add_argument("--max-parse-fail-rate", type=float, default=0.05, help="CI parse-failure threshold in [0, 1] (default: 0.05)")
     ap.add_argument("--sleep", type=float, default=1.5, help="Seconds between HF Datasets Server pages")
@@ -684,6 +835,8 @@ def main() -> int:
             max_truncation_rate=args.max_truncation_rate,
             max_parse_fail_rate=args.max_parse_fail_rate,
             out_jsonl=args.out,
+            compare_dir=args.compare_dir,
+            compare_html=args.compare_html,
             sleep_sec=args.sleep,
             allow_unpinned=args.allow_unpinned,
         )

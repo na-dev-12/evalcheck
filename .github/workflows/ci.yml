@@ -34,7 +34,18 @@ jobs:
           assert dist.version == evalcheck.__version__
           files = [str(f) for f in (dist.files or [])]
           assert any(f.endswith("LICENSE") for f in files), f"LICENSE missing from installed dist: {files}"
-          for fn in ("audit_path", "audit_rollouts", "audit_rollouts_file", "analyze_stability", "audit_scored_tsv", "audit_paired_tsv"):
+          for fn in (
+              "audit_path",
+              "audit_rollouts",
+              "audit_rollouts_file",
+              "compare_rollouts",
+              "compare_rollouts_files",
+              "analyze_stability",
+              "audit_scored_tsv",
+              "audit_paired_tsv",
+              "render_html_report",
+              "write_html_report",
+          ):
               assert hasattr(evalcheck, fn), f"missing top-level export {fn}"
           print(f"Verified evalcheck {dist.version} install and LICENSE metadata")
           EOF
@@ -88,6 +99,7 @@ jobs:
           EOF
           python examples/audit_public_cot.py --help | grep -q -- "--per-prompt"
           python examples/audit_git_archive.py --help > /dev/null
+          python examples/audit_multiblimp.py --help > /dev/null
 
   test-action:
     runs-on: ubuntu-latest
@@ -131,6 +143,76 @@ jobs:
           mode: stability
           extra-args: "--layout long -k 1 --dedupe first"
 
+      - name: Prepare standalone group-less lm-eval fixture for action test
+        run: |
+          python - <<'EOF'
+          import json, os
+          from pathlib import Path
+
+          out_dir = Path(os.environ["RUNNER_TEMP"]) / "standalone_lme"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          payload = {
+              "model_name": "demo/standalone-ci",
+              "git_hash": "65a25f43",
+              "group_subtasks": {},
+              "results": {
+                  "lang_a": {"acc,none": 0.75, "acc_norm,none": 0.75},
+                  "lang_b": {"acc,none": 0.50, "acc_norm,none": 0.50},
+              },
+              "configs": {
+                  "lang_a": {"task": "lang_a"},
+                  "lang_b": {"task": "lang_b"},
+              },
+              "n-samples": {
+                  "lang_a": {"original": 4, "effective": 4},
+                  "lang_b": {"original": 4, "effective": 4},
+              },
+              "task_hashes": {},
+          }
+          (out_dir / "results_2026-01-01T00-00-00.json").write_text(json.dumps(payload), encoding="utf-8")
+          EOF
+
+      - name: Run reusable action in compare mode with html-out (expect fail / exit 1 on truncation spike)
+        id: compare_check
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: compare
+          target: examples/fixtures/rollouts_compare_a.jsonl
+          target-b: examples/fixtures/rollouts_compare_b.jsonl
+          html-out: ${{ runner.temp }}/compare-action-report.html
+          extra-args: "--group-field subject --max-truncation-increase 0.05"
+
+      - name: Run reusable action in omissions mode with expected-tasks and html-out (expect fail / exit 1)
+        id: expected_tasks_check
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: omissions
+          target: examples/fixtures/lm_eval_clean
+          group: demo_suite
+          expected-tasks: "mrl_eng_latn,missing_lang"
+          html-out: ${{ runner.temp }}/omissions-action-report.html
+
+      - name: Run reusable action in check mode on standalone group-less lm-eval dir with html-out (expect pass / exit 0)
+        id: standalone_check
+        uses: ./
+        with:
+          mode: check
+          target: ${{ runner.temp }}/standalone_lme
+          expected-tasks: "lang_a,lang_b"
+          html-out: ${{ runner.temp }}/standalone-action-report.html
+
+      - name: Run reusable action in ties mode with html-out (expect fail / exit 1 on collapse)
+        id: ties_check
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: ties
+          target: examples/fixtures/mcq_ties.tsv
+          html-out: ${{ runner.temp }}/ties-action-report.html
+          extra-args: "--fail-on-collapse"
+
       - name: Run reusable action with invalid mode (expect fail-closed / exit 2)
         id: bad_mode
         continue-on-error: true
@@ -159,6 +241,27 @@ jobs:
           ST_PASSED: ${{ steps.stability_check.outputs.passed }}
           ST_RC: ${{ steps.stability_check.outputs.exit-code }}
           ST_SUMMARY: ${{ steps.stability_check.outputs.summary }}
+          CMP_OUTCOME: ${{ steps.compare_check.outcome }}
+          CMP_PASSED: ${{ steps.compare_check.outputs.passed }}
+          CMP_RC: ${{ steps.compare_check.outputs.exit-code }}
+          CMP_HTML: ${{ steps.compare_check.outputs.report-html }}
+          CMP_SUMMARY: ${{ steps.compare_check.outputs.summary }}
+          ET_OUTCOME: ${{ steps.expected_tasks_check.outcome }}
+          ET_PASSED: ${{ steps.expected_tasks_check.outputs.passed }}
+          ET_RC: ${{ steps.expected_tasks_check.outputs.exit-code }}
+          ET_HTML: ${{ steps.expected_tasks_check.outputs.report-html }}
+          ET_SUMMARY: ${{ steps.expected_tasks_check.outputs.summary }}
+          SA_OUTCOME: ${{ steps.standalone_check.outcome }}
+          SA_PASSED: ${{ steps.standalone_check.outputs.passed }}
+          SA_RC: ${{ steps.standalone_check.outputs.exit-code }}
+          SA_JSON: ${{ steps.standalone_check.outputs.report-json }}
+          SA_HTML: ${{ steps.standalone_check.outputs.report-html }}
+          SA_SUMMARY: ${{ steps.standalone_check.outputs.summary }}
+          TIES_OUTCOME: ${{ steps.ties_check.outcome }}
+          TIES_PASSED: ${{ steps.ties_check.outputs.passed }}
+          TIES_RC: ${{ steps.ties_check.outputs.exit-code }}
+          TIES_HTML: ${{ steps.ties_check.outputs.report-html }}
+          TIES_SUMMARY: ${{ steps.ties_check.outputs.summary }}
           BAD_OUTCOME: ${{ steps.bad_mode.outcome }}
           BAD_PASSED: ${{ steps.bad_mode.outputs.passed }}
           BAD_RC: ${{ steps.bad_mode.outputs.exit-code }}
@@ -195,6 +298,39 @@ jobs:
           assert os.environ["ST_RC"] == "0"
           st_sum = json.loads(os.environ["ST_SUMMARY"])
           assert st_sum["passed"] is True and st_sum["runs"] == 3 and st_sum["unique_models"] == 3
+
+          assert os.environ["CMP_OUTCOME"] == "failure"
+          assert os.environ["CMP_PASSED"] == "false"
+          assert os.environ["CMP_RC"] == "1"
+          cmp_sum = json.loads(os.environ["CMP_SUMMARY"])
+          assert cmp_sum["passed"] is False and cmp_sum["exit_code"] == 1 and cmp_sum["churn_rate"] == 0.5
+          cmp_html = Path(os.environ["CMP_HTML"])
+          assert cmp_html.is_file() and "6-Way Error Transition Matrix" in cmp_html.read_text(encoding="utf-8")
+
+          assert os.environ["ET_OUTCOME"] == "failure"
+          assert os.environ["ET_PASSED"] == "false"
+          assert os.environ["ET_RC"] == "1"
+          et_sum = json.loads(os.environ["ET_SUMMARY"])
+          assert et_sum["passed"] is False and et_sum["exit_code"] == 1
+          et_html = Path(os.environ["ET_HTML"])
+          assert et_html.is_file() and "missing_lang" in et_html.read_text(encoding="utf-8")
+
+          assert os.environ["SA_OUTCOME"] == "success"
+          assert os.environ["SA_PASSED"] == "true"
+          assert os.environ["SA_RC"] == "0"
+          sa_rep = json.loads(Path(os.environ["SA_JSON"]).read_text(encoding="utf-8"))
+          assert sa_rep["passed"] is True and sa_rep["omissions"]["reports"][0]["mode"] == "standalone"
+          assert sa_rep["stability"]["status"] == "skipped"
+          sa_html = Path(os.environ["SA_HTML"])
+          assert sa_html.is_file() and "Unified CI Preflight Check" in sa_html.read_text(encoding="utf-8")
+
+          assert os.environ["TIES_OUTCOME"] == "failure"
+          assert os.environ["TIES_PASSED"] == "false"
+          assert os.environ["TIES_RC"] == "1"
+          ties_sum = json.loads(os.environ["TIES_SUMMARY"])
+          assert ties_sum["passed"] is False and ties_sum["exit_code"] == 1
+          ties_html = Path(os.environ["TIES_HTML"])
+          assert ties_html.is_file() and "Tie-Breaking" in ties_html.read_text(encoding="utf-8")
 
           assert os.environ["BAD_OUTCOME"] == "failure"
           assert os.environ["BAD_PASSED"] == "false"

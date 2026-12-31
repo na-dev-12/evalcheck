@@ -40,6 +40,14 @@ inputs:
     description: "Maximum allowed parse-failure rate in [0, 1] (rollout or check --rollouts)."
     required: false
     default: ""
+  expected-tasks:
+    description: "Optional comma-separated expected task names or newline-delimited task roster file (lm-eval omissions or check)."
+    required: false
+    default: ""
+  html-out:
+    description: "Optional path to write a self-contained interactive HTML report (all modes: check, omissions, stability, rollout, compare, or ties)."
+    required: false
+    default: ""
   python-version:
     description: "Python version to set up (>=3.10). Set empty string to use the runner's existing Python."
     required: false
@@ -59,6 +67,9 @@ outputs:
   report-json:
     description: "Path to the full JSON report file written during the run (empty if no JSON was emitted)."
     value: ${{ steps.run.outputs.report-json }}
+  report-html:
+    description: "Path to the interactive HTML report file when html-out was provided and written (empty otherwise)."
+    value: ${{ steps.run.outputs.report-html }}
   summary:
     description: "Compact single-line JSON summary of the evalcheck run."
     value: ${{ steps.run.outputs.summary }}
@@ -118,6 +129,8 @@ runs:
         INPUT_EXPECT_K: ${{ inputs.expect-k }}
         INPUT_MAX_TRUNCATION_RATE: ${{ inputs.max-truncation-rate }}
         INPUT_MAX_PARSE_FAIL_RATE: ${{ inputs.max-parse-fail-rate }}
+        INPUT_EXPECTED_TASKS: ${{ inputs.expected-tasks }}
+        INPUT_HTML_OUT: ${{ inputs.html-out }}
         INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
       run: |
         set -euo pipefail
@@ -258,6 +271,7 @@ runs:
                 "passed": "false",
                 "exit-code": "2",
                 "report-json": "",
+                "report-html": "",
                 "summary": json.dumps(summary_obj, separators=(",", ":"), ensure_ascii=True),
             })
             _write_step_summary(mode or "unknown", target or "(empty)", 2, False, summary_obj)
@@ -272,6 +286,8 @@ runs:
         expect_k = os.environ.get("INPUT_EXPECT_K", "").strip()
         max_trunc = os.environ.get("INPUT_MAX_TRUNCATION_RATE", "").strip()
         max_parse = os.environ.get("INPUT_MAX_PARSE_FAIL_RATE", "").strip()
+        expected_tasks = os.environ.get("INPUT_EXPECTED_TASKS", "").strip()
+        html_out = os.environ.get("INPUT_HTML_OUT", "").strip()
         extra_raw = os.environ.get("INPUT_EXTRA_ARGS", "").strip()
 
         if mode not in ALLOWED_MODES:
@@ -294,6 +310,7 @@ runs:
                     ("expect-k", expect_k),
                     ("max-truncation-rate", max_trunc),
                     ("max-parse-fail-rate", max_parse),
+                    ("expected-tasks", expected_tasks),
                 )
                 if val
             ]
@@ -306,6 +323,9 @@ runs:
                 )
         elif target_b:
             _fail_config(mode, target, "input 'target-b' is only supported when mode is 'compare'", target_b)
+
+        if expected_tasks and mode not in ("omissions", "check"):
+            _fail_config(mode, target, "input 'expected-tasks' is only supported when mode is 'omissions' or 'check'", target_b)
 
         extra_tokens: list[str] = []
         if extra_raw:
@@ -326,6 +346,8 @@ runs:
             ("--expect-k", expect_k),
             ("--max-truncation-rate", max_trunc),
             ("--max-parse-fail-rate", max_parse),
+            ("--expected-tasks", expected_tasks),
+            ("--html-out", html_out),
         ):
             if val:
                 argv.append(f"{flag}={val}")
@@ -387,10 +409,12 @@ runs:
             if target_b:
                 summary_obj["target_b"] = target_b
 
+        report_html_out = html_out if (html_out and parsed is not None and Path(html_out).is_file()) else ""
         _write_github_output({
             "passed": "true" if passed else "false",
             "exit-code": str(rc),
             "report-json": report_path,
+            "report-html": report_html_out,
             "summary": json.dumps(summary_obj, separators=(",", ":"), ensure_ascii=True),
         })
         _write_step_summary(mode, target, rc, passed, summary_obj)
