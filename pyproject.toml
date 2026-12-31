@@ -8,7 +8,7 @@ version = "0.7.0"
 description = "Zero-dependency CI preflight gate for LLM evaluation artifacts (lm-eval, OLMES, LightEval, CoT rollouts)."
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
 authors = [
     {name = "Nabil Azim"}

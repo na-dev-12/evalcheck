@@ -43,56 +43,63 @@ from evalcheck.omissions import (
 )
 
 
-def _betacf(a: float, b: float, x: float) -> float:
-    """Evaluate continued fraction for incomplete beta I_x(a, b) via modified Lentz method."""
-    fpmin = 1e-300
-    qab = a + b
-    qap = a + 1.0
-    qam = a - 1.0
-    c = 1.0
-    d = 1.0 - qab * x / qap
-    if abs(d) < fpmin:
-        d = fpmin
-    d = 1.0 / d
-    h = d
-    for m in range(1, 200):
-        m2 = 2 * m
-        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
-        d = 1.0 + aa * d
-        if abs(d) < fpmin:
-            d = fpmin
-        c = 1.0 + aa / c
-        if abs(c) < fpmin:
-            c = fpmin
-        d = 1.0 / d
-        h *= d * c
-        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
-        d = 1.0 + aa * d
-        if abs(d) < fpmin:
-            d = fpmin
-        c = 1.0 + aa / c
-        if abs(c) < fpmin:
-            c = fpmin
-        d = 1.0 / d
-        delta = d * c
-        h *= delta
-        if abs(delta - 1.0) < 1e-15:
-            break
-    return h
+def _beta_cf_convergent(alpha: float, beta: float, x: float) -> float:
+    """Evaluate the NIST DLMF 8.17.22 continued fraction via Euler-Wallis convergents.
+
+    Computes 1 / (1 + d_1 / (1 + d_2 / (1 + ...))) using the classical three-term
+    recurrence p_k = p_{k-1} + d_k p_{k-2}, q_k = q_{k-1} + d_k q_{k-2} with
+    periodic rescaling to prevent overflow/underflow.
+    """
+    p_prev, p_curr = 0.0, 1.0
+    q_prev, q_curr = 1.0, 1.0
+    prev_ratio = 1.0
+    for step in range(1, 401):
+        if step & 1:
+            idx = (step - 1) // 2
+            coeff = -((alpha + idx) * (alpha + beta + idx) * x) / (
+                (alpha + 2 * idx) * (alpha + 2 * idx + 1.0)
+            )
+        else:
+            idx = step // 2
+            coeff = (idx * (beta - idx) * x) / (
+                (alpha + 2 * idx - 1.0) * (alpha + 2 * idx)
+            )
+        p_next = p_curr + coeff * p_prev
+        q_next = q_curr + coeff * q_prev
+        if q_next != 0.0:
+            scale = abs(q_next)
+            if scale > 1e100 or scale < 1e-100:
+                inv = 1.0 / q_next
+                p_curr *= inv
+                p_next *= inv
+                q_curr *= inv
+                q_next = 1.0
+            ratio = p_next / q_next
+            if step >= 4 and abs(ratio - prev_ratio) <= 1e-15 * abs(ratio):
+                return ratio
+            prev_ratio = ratio
+        p_prev, p_curr = p_curr, p_next
+        q_prev, q_curr = q_curr, q_next
+    return prev_ratio
 
 
-def _reg_inc_beta(a: float, b: float, x: float) -> float:
-    """Regularized incomplete beta function I_x(a, b) in [0, 1]."""
+def _reg_inc_beta(alpha: float, beta: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(alpha, beta) in [0, 1] (DLMF 8.17.4, 8.17.22)."""
     if x <= 0.0:
         return 0.0
     if x >= 1.0:
         return 1.0
-    bt = math.exp(
-        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x)
+    log_prefactor = (
+        math.lgamma(alpha + beta)
+        - math.lgamma(alpha)
+        - math.lgamma(beta)
+        + alpha * math.log(x)
+        + beta * math.log1p(-x)
     )
-    if x < (a + 1.0) / (a + b + 2.0):
-        return bt * _betacf(a, b, x) / a
-    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+    prefactor = math.exp(log_prefactor) if log_prefactor > -745.0 else 0.0
+    if x < (alpha + 1.0) / (alpha + beta + 2.0):
+        return prefactor * _beta_cf_convergent(alpha, beta, x) / alpha
+    return 1.0 - prefactor * _beta_cf_convergent(beta, alpha, 1.0 - x) / beta
 
 
 def student_t_crit_05(df: int) -> float:
