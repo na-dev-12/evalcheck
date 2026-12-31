@@ -27,7 +27,7 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://na-dev-12.github.io/checks.html"
+Homepage = "https://nabilazim.com/checks.html"
 Repository = "https://github.com/na-dev-12/evalcheck"
 Issues = "https://github.com/na-dev-12/evalcheck/issues"
 
