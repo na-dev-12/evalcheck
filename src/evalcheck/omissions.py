@@ -614,6 +614,13 @@ def _audit_lm_eval_standalone(
         if slot is not None and not isinstance(slot, dict):
             raise ValueError(f"results[{task_name!r}] is not an object")
 
+        orphaned_suffixed_key: str | None = None
+        if slot is None and task_name not in group_keys:
+            for ck in cfg_keys:
+                if ck != task_name and ck in results:
+                    orphaned_suffixed_key = ck
+                    break
+
         task_metrics: list[str] = []
         result_issue: str | None = None
         if slot is None:
@@ -793,6 +800,8 @@ def _audit_lm_eval_standalone(
                 "reason": reasons[0],
                 "reasons": reasons,
             }
+            if orphaned_suffixed_key is not None:
+                entry["orphaned_suffixed_result_key"] = orphaned_suffixed_key
             if sample_logged_by_metric:
                 if len(sample_logged_by_metric) == 1:
                     entry["logged_correct"] = next(iter(sample_logged_by_metric.values()))
@@ -1019,6 +1028,8 @@ def audit_lm_eval_file(
             covered_rows = 0
             confirmed_correct = 0
             missing_logged_correct = 0
+            binary_metrics_checked = 0
+            max_int_err = 0.0
             available_scores: list[float] = []
             weighted_scores: list[float] = []
             repaired_by_leaf: dict[str, float] = {}
@@ -1027,6 +1038,7 @@ def audit_lm_eval_file(
             invalid_child_groups: list[dict[str, Any]] = []
             renamed_configs: list[dict[str, Any]] = []
             invalid_values: list[dict[str, Any]] = []
+            integer_count_mismatches: list[dict[str, Any]] = []
 
             if is_nested:
                 desc_groups: list[str] = []
@@ -1111,6 +1123,8 @@ def audit_lm_eval_file(
                             existing["effective_rows"] = entry["effective_rows"]
                         if "logged_correct" not in existing and "logged_correct" in entry:
                             existing["logged_correct"] = entry["logged_correct"]
+                        if "orphaned_suffixed_result_key" not in existing and "orphaned_suffixed_result_key" in entry:
+                            existing["orphaned_suffixed_result_key"] = entry["orphaned_suffixed_result_key"]
                         return
                 missing_tasks.append(entry)
 
@@ -1170,6 +1184,8 @@ def audit_lm_eval_file(
                         miss_reasons.append("absent_from_task_hashes")
                     if len(miss_reasons) > 1:
                         entry["reasons"] = miss_reasons
+                    if slot is None and cfg_key != task_name and cfg_key in results:
+                        entry["orphaned_suffixed_result_key"] = cfg_key
                     if sample_info is not None:
                         entry["logged_correct"] = sample_info["correct"]
                         missing_logged_correct += sample_info["correct"]
@@ -1217,6 +1233,25 @@ def audit_lm_eval_file(
                     expected_acc = sample_info["correct"] / eff
                     _need(_close(val, expected_acc), f"{task_name}: logged score {val} != sample bits {expected_acc}")
 
+                cfg_obj = configs.get(cfg_key)
+                if is_known_binary and _supports_strict_binary_int_count(cfg_obj, score_base):
+                    binary_metrics_checked += 1
+                    nearest = round(val * eff)
+                    nearest_ratio = nearest / eff
+                    err = abs(val - nearest_ratio)
+                    if err > max_int_err:
+                        max_int_err = err
+                    if err > TOL:
+                        integer_count_mismatches.append({
+                            "task": task_name,
+                            "metric": met,
+                            "value": val,
+                            "effective_rows": eff,
+                            "nearest_count": nearest,
+                            "nearest_ratio": nearest_ratio,
+                            "abs_error": err,
+                        })
+
                 covered_rows += eff
                 available_scores.append(val)
                 weighted_scores.append(val * eff)
@@ -1244,6 +1279,31 @@ def audit_lm_eval_file(
                     current_leaf_cfg_keys.update(cfgs if cfgs else [lt])
 
                 if group is not None:
+                    for sib_cfg_key in sorted(all_non_empty_leaf_cfg_keys - current_leaf_cfg_keys):
+                        if sib_cfg_key in roster_keys_set:
+                            continue
+                        sib_cfg = configs.get(sib_cfg_key)
+                        sib_in_configs = (
+                            isinstance(sib_cfg, dict)
+                            and isinstance(sib_cfg.get("task"), str)
+                            and bool(sib_cfg["task"].strip())
+                        )
+                        sib_task = sib_cfg["task"] if sib_in_configs else sib_cfg_key
+                        ns_sib = n_samples.get(sib_cfg_key)
+                        eff_sib = ns_sib.get("effective") if isinstance(ns_sib, dict) else None
+                        sib_reasons = ["missing_sample_file"]
+                        th_sib = task_hashes.get(sib_cfg_key)
+                        if not (isinstance(th_sib, str) and bool(th_sib.strip())):
+                            sib_reasons.append("absent_from_task_hashes")
+                        sib_entry: dict[str, Any] = {
+                            "task": sib_task,
+                            "config_key": sib_cfg_key if sib_in_configs else None,
+                            "effective_rows": eff_sib if (type(eff_sib) is int and eff_sib > 0) else None,
+                            "reason": sib_reasons[0],
+                        }
+                        if len(sib_reasons) > 1:
+                            sib_entry["reasons"] = sib_reasons
+                        _record_missing(sib_entry)
                     for sa_cfg_key in sorted(configs.keys()):
                         if sa_cfg_key in all_non_empty_leaf_cfg_keys or sa_cfg_key in group_keys:
                             continue
@@ -1449,7 +1509,7 @@ def audit_lm_eval_file(
             status = "ok"
             if missing_tasks or missing_child_groups or not published_is_finite or covered_rows == 0:
                 status = "incomplete"
-            elif invalid_child_groups or not group_consistency_ok or not matches:
+            elif invalid_child_groups or not group_consistency_ok or not matches or integer_count_mismatches:
                 status = "mismatch"
             elif renamed_configs:
                 status = "renamed_keys"
@@ -1474,12 +1534,15 @@ def audit_lm_eval_file(
                 "invalid_child_groups": invalid_child_groups,
                 "declared_rows": declared_rows,
                 "scored_rows": covered_rows,
+                "binary_metrics_checked": binary_metrics_checked,
+                "max_integer_count_error": max_int_err,
                 "recomputed_on_scored": recomputed,
                 "matches_published": matches,
                 "group_map_consistent": group_consistency_ok,
                 "missing": missing_tasks,
                 "renamed_configs": renamed_configs,
                 "invalid_values": invalid_values,
+                "integer_count_mismatches": integer_count_mismatches,
                 "sample_roster_checked": roster_keys_set is not None,
                 "expected_tasks_checked": expected_tasks_list is not None,
             }

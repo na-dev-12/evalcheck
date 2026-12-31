@@ -1,4 +1,4 @@
-"""Comprehensive tests for v0.6.0 standalone lm-eval auditing and interactive HTML reports."""
+"""Comprehensive tests for standalone/grouped lm-eval auditing, interactive HTML reports, and v0.7.0 features."""
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
@@ -2651,6 +2651,493 @@ class TestStandaloneHybridAndHtmlRegressions(unittest.TestCase):
                     if "absent_from_task_hashes" in m.get("reasons", [m["reason"]])
                 }
                 self.assertEqual(found_th_missing, expected_missing_tasks)
+
+
+class TestV070Features(unittest.TestCase):
+    def test_grouped_per_leaf_binary_integer_count_check_compensating_edit_guards_and_html(self) -> None:
+        """Grouped mode catches compensating two-leaf binary edits while staying false-positive free on non-strict configs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+
+            # 1. Clean grouped run passes and reports binary_metrics_checked / max_integer_count_error
+            p_clean = d / "results_clean.json"
+            clean_obj = {
+                "model_name": "demo/grouped-int",
+                "group_subtasks": {"g": ["leaf_a", "leaf_b"]},
+                "groups": {"g": {"acc,none": 0.50}},
+                "results": {
+                    "g": {"acc,none": 0.50},
+                    "leaf_a": {"acc,none": 0.40},
+                    "leaf_b": {"acc,none": 0.60},
+                },
+                "configs": {
+                    "leaf_a": {"task": "leaf_a", "repeats": 1, "metric_list": [{"metric": "acc", "aggregation": "mean"}]},
+                    "leaf_b": {"task": "leaf_b", "repeats": 1, "metric_list": [{"metric": "acc", "aggregation": "mean"}]},
+                },
+                "n-samples": {"leaf_a": {"effective": 10}, "leaf_b": {"effective": 10}},
+            }
+            p_clean.write_text(json.dumps(clean_obj), encoding="utf-8")
+            rep_clean = audit_lm_eval_file(p_clean, group="g", metric="acc,none")[0]
+            self.assertEqual(rep_clean["status"], "ok")
+            self.assertEqual(rep_clean["binary_metrics_checked"], 2)
+            self.assertEqual(rep_clean["integer_count_mismatches"], [])
+            self.assertLessEqual(rep_clean["max_integer_count_error"], 1e-12)
+
+            # 2. Compensating two-leaf edit (+1e-5 on leaf_a, -1e-5 on leaf_b): group mean stays EXACT 0.50,
+            #    yet grouped integer-count check catches BOTH leaves (status=mismatch, exit 1)!
+            p_comp = d / "results_comp.json"
+            comp_obj = json.loads(json.dumps(clean_obj))
+            comp_obj["results"]["leaf_a"]["acc,none"] = 0.40001
+            comp_obj["results"]["leaf_b"]["acc,none"] = 0.59999
+            p_comp.write_text(json.dumps(comp_obj), encoding="utf-8")
+
+            res_cli = _run_cli("omissions", str(p_comp), "--group", "g", "--metric", "acc,none")
+            self.assertEqual(res_cli.returncode, 1, res_cli.stderr)
+            self.assertIn("[MISMATCH]", res_cli.stdout)
+            self.assertIn("integer-count mismatch: leaf_a [acc,none]", res_cli.stdout)
+            self.assertIn("integer-count mismatch: leaf_b [acc,none]", res_cli.stdout)
+
+            out_comp = audit_path(p_comp, group="g", metric="acc,none")
+            self.assertFalse(out_comp["passed"])
+            rep_comp = out_comp["reports"][0]
+            self.assertEqual(rep_comp["status"], "mismatch")
+            self.assertIn("equal_leaf_task", rep_comp["matches_published"])
+            self.assertIn("by_effective_rows", rep_comp["matches_published"])
+            self.assertEqual(len(rep_comp["integer_count_mismatches"]), 2)
+            self.assertAlmostEqual(rep_comp["max_integer_count_error"], 1e-5, places=10)
+
+            # HTML report renders grouped integer_count_mismatches without double-counting Issues (exactly 2!)
+            html_comp = render_html_report("omissions", out_comp)
+            self.assertIn("Binary Int-Count Check", html_comp)
+            self.assertIn("Binary Integer-Count Compatibility Mismatches", html_comp)
+            self.assertRegex(html_comp, r'<td class="num" data-val="2">2</td><td><span class="badge badge-fail">MISMATCH</span>')
+
+            # XSS payload in grouped integer_count_mismatches is strictly escaped
+            xss = '</script><img src=x onerror=alert(1)>'
+            xss_obj = json.loads(json.dumps(comp_obj))
+            xss_obj["model_name"] = xss
+            p_xss = d / "results_comp_xss.json"
+            p_xss.write_text(json.dumps(xss_obj), encoding="utf-8")
+            html_xss = render_html_report("omissions", audit_path(p_xss, group="g", metric="acc,none"))
+            self.assertNotIn("<img src=x", html_xss)
+            self.assertNotIn("</script><img", html_xss)
+
+            # 3. Nested grouped compensating two-leaf edit across sibling child groups is caught
+            p_nest = d / "results_nest_comp.json"
+            p_nest.write_text(
+                json.dumps({
+                    "model_name": "demo/nest-comp",
+                    "group_subtasks": {
+                        "mmlu": ["mmlu_stem", "mmlu_hum"],
+                        "mmlu_stem": ["algebra"],
+                        "mmlu_hum": ["history"],
+                    },
+                    "results": {
+                        "mmlu": {"acc,none": 0.50},
+                        "mmlu_stem": {"acc,none": 0.40001},
+                        "mmlu_hum": {"acc,none": 0.59999},
+                        "algebra": {"acc,none": 0.40001},
+                        "history": {"acc,none": 0.59999},
+                    },
+                    "configs": {"algebra": {"task": "algebra"}, "history": {"task": "history"}},
+                    "n-samples": {"algebra": {"effective": 10}, "history": {"effective": 10}},
+                }),
+                encoding="utf-8",
+            )
+            rep_nest = audit_lm_eval_file(p_nest, group="mmlu", metric="acc,none")[0]
+            self.assertEqual(rep_nest["status"], "mismatch")
+            self.assertEqual(len(rep_nest["integer_count_mismatches"]), 2)
+
+            # 4. Guards: repeats != 1, process_results, non-mean aggregation, and non-binary metrics pass with 0 false positives
+            guard_cases = [
+                (
+                    "repeats_8",
+                    "exact_match,strict-match",
+                    0.0625,
+                    0.1875,
+                    {"task": "t1", "repeats": 8, "metric_list": [{"metric": "exact_match", "aggregation": "mean"}]},
+                    {"task": "t2", "repeats": 8, "metric_list": [{"metric": "exact_match", "aggregation": "mean"}]},
+                ),
+                (
+                    "process_results",
+                    "em,none",
+                    0.7333333333333333,
+                    0.2666666666666667,
+                    {"task": "t1", "process_results": "def process_results(doc, res): ...", "metric_list": [{"metric": "em", "aggregation": "mean"}]},
+                    {"task": "t2", "process_results": "def process_results(doc, res): ...", "metric_list": [{"metric": "em", "aggregation": "mean"}]},
+                ),
+                (
+                    "weighted_mean_agg",
+                    "acc,none",
+                    0.712345,
+                    0.287655,
+                    {"task": "t1", "metric_list": [{"metric": "acc", "aggregation": "weighted_mean"}]},
+                    {"task": "t2", "metric_list": [{"metric": "acc", "aggregation": "weighted_mean"}]},
+                ),
+                (
+                    "continuous_ppl",
+                    "perplexity,none",
+                    14.321987,
+                    15.678013,
+                    {"task": "t1"},
+                    {"task": "t2"},
+                ),
+            ]
+            for label, met, v1, v2, cfg1, cfg2 in guard_cases:
+                pg = d / f"results_guard_{label}.json"
+                pub = (v1 + v2) / 2.0
+                pg.write_text(
+                    json.dumps({
+                        "model_name": f"demo/{label}",
+                        "group_subtasks": {"g": ["t1", "t2"]},
+                        "groups": {"g": {met: pub}},
+                        "results": {"g": {met: pub}, "t1": {met: v1}, "t2": {met: v2}},
+                        "configs": {"t1": cfg1, "t2": cfg2},
+                        "n-samples": {"t1": {"effective": 10}, "t2": {"effective": 10}},
+                    }),
+                    encoding="utf-8",
+                )
+                rep_g = audit_lm_eval_file(pg, group="g", metric=met)[0]
+                self.assertEqual(rep_g["status"], "ok", label)
+                self.assertEqual(rep_g["binary_metrics_checked"], 0, label)
+                self.assertEqual(rep_g["integer_count_mismatches"], [], label)
+
+    def test_grouped_forward_sample_roster_catches_missing_sibling_group_sample_files(self) -> None:
+        """Under --group g1 --check-sample-roster, deleting a sibling group g2 leaf's sample file fails closed (missing_sample_file)."""
+        stamp = "2026-05-07T11-30-09.217684"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Flat two-group file: g1=[a, b], g2=[c]
+            d1 = root / "two_groups"
+            d1.mkdir()
+            for k in ("a", "b", "c"):
+                (d1 / f"samples_{k}_{stamp}.jsonl").write_text("", encoding="utf-8")
+            p1 = d1 / f"results_{stamp}.json"
+            base_2g = {
+                "model_name": "demo/two-groups",
+                "group_subtasks": {"g1": ["a", "b"], "g2": ["c"]},
+                "results": {
+                    "g1": {"acc,none": 0.50},
+                    "g2": {"acc,none": 0.80},
+                    "a": {"acc,none": 0.40},
+                    "b": {"acc,none": 0.60},
+                    "c": {"acc,none": 0.80},
+                },
+                "configs": {"a": {"task": "a"}, "b": {"task": "b"}, "c": {"task": "c"}},
+                "n-samples": {"a": {"effective": 10}, "b": {"effective": 10}, "c": {"effective": 10}},
+                "task_hashes": {"a": "a" * 64, "b": "b" * 64, "c": "c" * 64},
+            }
+            p1.write_text(json.dumps(base_2g), encoding="utf-8")
+            self.assertEqual(_run_cli("omissions", str(p1), "--group", "g1", "--check-sample-roster").returncode, 0)
+
+            # Delete sibling group g2 leaf sample file -> --group g1 --check-sample-roster MUST fail closed!
+            (d1 / f"samples_c_{stamp}.jsonl").unlink()
+            res_sib = _run_cli("omissions", str(p1), "--group", "g1", "--check-sample-roster", "--json")
+            self.assertEqual(res_sib.returncode, 1, res_sib.stderr)
+            out_sib = json.loads(res_sib.stdout)
+            self.assertFalse(out_sib["passed"])
+            rep_sib = out_sib["reports"][0]
+            self.assertEqual(rep_sib["status"], "incomplete")
+            c_miss = next(m for m in rep_sib["missing"] if m["task"] == "c")
+            self.assertEqual(c_miss["reason"], "missing_sample_file")
+            self.assertEqual(c_miss["config_key"], "c")
+            self.assertEqual(c_miss["effective_rows"], 10)
+
+            # Deleting BOTH samples_c and task_hashes["c"] records both reasons
+            no_th = json.loads(json.dumps(base_2g))
+            del no_th["task_hashes"]["c"]
+            p1.write_text(json.dumps(no_th), encoding="utf-8")
+            rep_both = audit_path(p1, group="g1", check_sample_roster=True)["reports"][0]
+            c_both = next(m for m in rep_both["missing"] if m["task"] == "c")
+            self.assertEqual(c_both["reasons"], ["missing_sample_file", "absent_from_task_hashes"])
+
+            # 2. Sibling group leaf with -1 renamed config key (c-1 -> task c)
+            d2 = root / "sibling_renamed"
+            d2.mkdir()
+            (d2 / f"samples_a_{stamp}.jsonl").write_text("", encoding="utf-8")
+            (d2 / f"samples_b_{stamp}.jsonl").write_text("", encoding="utf-8")
+            # Intentionally omit samples_c-1_<stamp>.jsonl
+            ren_2g = json.loads(json.dumps(base_2g))
+            ren_2g["configs"]["c-1"] = ren_2g["configs"].pop("c")
+            ren_2g["n-samples"]["c-1"] = ren_2g["n-samples"].pop("c")
+            ren_2g["task_hashes"]["c-1"] = ren_2g["task_hashes"].pop("c")
+            p2 = d2 / f"results_{stamp}.json"
+            p2.write_text(json.dumps(ren_2g), encoding="utf-8")
+            rep_ren = audit_path(p2, group="g1", check_sample_roster=True)["reports"][0]
+            self.assertEqual(rep_ren["status"], "incomplete")
+            c_ren = next(m for m in rep_ren["missing"] if m["task"] == "c")
+            self.assertEqual(c_ren["config_key"], "c-1")
+            self.assertEqual(c_ren["reason"], "missing_sample_file")
+
+            # 3. Nested MMLU run audited with --group mmlu_stem catches deleted sibling mmlu_hum sample file
+            d3 = root / "nested_sibling"
+            d3.mkdir()
+            (d3 / f"samples_algebra_{stamp}.jsonl").write_text("", encoding="utf-8")
+            p3 = d3 / f"results_{stamp}.json"
+            p3.write_text(
+                json.dumps({
+                    "model_name": "demo/nested-sib",
+                    "group_subtasks": {
+                        "mmlu": ["mmlu_stem", "mmlu_hum"],
+                        "mmlu_stem": ["algebra"],
+                        "mmlu_hum": ["history"],
+                    },
+                    "results": {
+                        "mmlu": {"acc,none": 0.60},
+                        "mmlu_stem": {"acc,none": 0.50},
+                        "mmlu_hum": {"acc,none": 0.70},
+                        "algebra": {"acc,none": 0.50},
+                        "history": {"acc,none": 0.70},
+                    },
+                    "configs": {"algebra": {"task": "algebra"}, "history": {"task": "history"}},
+                    "n-samples": {"algebra": {"effective": 10}, "history": {"effective": 10}},
+                    "task_hashes": {"algebra": "a" * 64, "history": "b" * 64},
+                }),
+                encoding="utf-8",
+            )
+            rep_ns = audit_path(p3, group="mmlu_stem", check_sample_roster=True)["reports"][0]
+            self.assertEqual(rep_ns["status"], "incomplete")
+            self.assertTrue(any(m["task"] == "history" and m["reason"] == "missing_sample_file" for m in rep_ns["missing"]))
+
+    def test_compare_html_all_prompts_aime25_30_prompts_cap_and_xss_escaping(self) -> None:
+        """--html-all-prompts embeds every matched prompt (including unchanged) on 30-prompt AIME-25 runs, caps huge tables, and escapes XSS."""
+        from evalcheck.compare import MAX_ALL_PROMPTS, compare_rollouts
+        from evalcheck.html_report import HTML_PROMPT_TABLE_CAP
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            # 1. Synthetic 30-prompt x 64-rollout AIME-25-shaped comparison (11 improved, 0 regressed, 19 unchanged)
+            rows_a = []
+            rows_b = []
+            improved_counts = {18: 47, 29: 14, 3: 9, 26: 7, 8: 2, 1: 2, 4: 2, 9: 2, 12: 1, 15: 1, 22: 1}
+            for pidx in range(30):
+                pid = f"aime25_{pidx:03d}"
+                rep_n = improved_counts.get(pidx, 0)
+                for s in range(64):
+                    if s < 20:
+                        ca, cb, ea, eb = 1, 1, "106", "106"
+                    elif s < 20 + rep_n:
+                        ca, cb, ea, eb = 0, 1, "bad_p50", "106"
+                    elif pidx == 0 and s == 63:
+                        ca, cb, ea, eb = 0, 0, "wrong_a", "wrong_b"
+                    else:
+                        ca, cb, ea, eb = 0, 0, "0", "0"
+                    rows_a.append({"prompt_id": pid, "sample_id": s, "correct": ca, "extracted": ea, "finish_reason": "stop", "total_tokens": 1000})
+                    rows_b.append({"prompt_id": pid, "sample_id": s, "correct": cb, "extracted": eb, "finish_reason": "stop", "total_tokens": 1000})
+
+            pa = d / "aime25_a.jsonl"
+            pb = d / "aime25_b.jsonl"
+            pa.write_text("\n".join(json.dumps(r) for r in rows_a) + "\n", encoding="utf-8")
+            pb.write_text("\n".join(json.dumps(r) for r in rows_b) + "\n", encoding="utf-8")
+
+            # Default mode omits all_prompts and caps HTML table to --top-n 5
+            rep_default = compare_rollouts_files(pa, pb)
+            self.assertNotIn("all_prompts", rep_default["prompt_deltas"])
+            html_default = render_html_report("compare", rep_default)
+            self.assertIn("Showing top 5 regressions/improvements; pass --top-n for more", html_default)
+            self.assertNotIn("aime25_000", html_default.split('<script id="evalcheck-data"')[0])
+
+            # --html-all-prompts embeds ALL 30/30 prompts (including unchanged aime25_000..aime25_029)
+            out_html = d / "aime25_all.html"
+            res = _run_cli("compare", str(pa), str(pb), "--html-all-prompts", "--html-out", str(out_html), "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            pd = data["prompt_deltas"]
+            self.assertEqual(len(pd["all_prompts"]), 30)
+            self.assertEqual(pd["all_prompts_total"], 30)
+            self.assertFalse(pd["all_prompts_truncated"])
+            self.assertEqual(pd["all_prompts_cap"], MAX_ALL_PROMPTS)
+            # First row is aime25_018 (+47/64), and aime25_000 (unchanged with 1 wrong_a_to_wrong_b) appears before zero-mirage unchanged prompts
+            self.assertEqual(pd["all_prompts"][0]["prompt_id"], "aime25_018")
+            unchanged_ids = [p["prompt_id"] for p in pd["all_prompts"] if p["delta"] == 0.0]
+            self.assertEqual(len(unchanged_ids), 19)
+            self.assertEqual(unchanged_ids[0], "aime25_000")
+
+            html_text = out_html.read_text(encoding="utf-8")
+            markup_only = html_text.split('<script id="evalcheck-data"')[0]
+            self.assertIn("All Matched Prompts", markup_only)
+            self.assertIn("Showing all 30 matched prompts", markup_only)
+            self.assertIn('data-table-filter="unchanged"', markup_only)
+            self.assertIn("UNCHANGED", markup_only)
+            for pidx in range(30):
+                self.assertIn(f"aime25_{pidx:03d}", markup_only)
+            self.assertIsNone(re.search(r"&amp;(?:middot|rarr|amp|Delta);", html_text))
+
+            # 2. Safe DOM cap in render_html_report when > HTML_PROMPT_TABLE_CAP prompts supplied directly
+            over_cap = HTML_PROMPT_TABLE_CAP + 5
+            big_rep = json.loads(json.dumps(data))
+            big_rep["prompt_deltas"]["all_prompts"] = [
+                {
+                    "prompt_id": f"p_{i:05d}",
+                    "rollouts": 1,
+                    "run_a_rate": 1.0,
+                    "run_b_rate": 1.0,
+                    "delta": 0.0,
+                    "delta_pp": 0.0,
+                    "a_truncated": 0,
+                    "b_truncated": 0,
+                    "a_parse_failed": 0,
+                    "b_parse_failed": 0,
+                }
+                for i in range(over_cap)
+            ]
+            big_rep["prompt_deltas"]["all_prompts_total"] = over_cap
+            big_rep["prompt_deltas"]["all_prompts_truncated"] = True
+            html_big = render_html_report("compare", big_rep)
+            big_markup = html_big.split('<script id="evalcheck-data"')[0]
+            self.assertIn(f"Showing first {HTML_PROMPT_TABLE_CAP:,} of {over_cap:,} prompts", big_markup)
+            self.assertIn(f"p_{HTML_PROMPT_TABLE_CAP - 1:05d}", big_markup)
+            self.assertNotIn(f"p_{HTML_PROMPT_TABLE_CAP:05d}", big_markup)
+
+            # 3. Strict XSS escaping on unchanged all_prompts rows
+            xss_1 = '</script><img src=x onerror=alert(1)>'
+            xss_2 = '"><svg onload=alert(2)>'
+            sa_xss = io.StringIO(json.dumps({"prompt_id": xss_1, "correct": 1, "subject": xss_2}) + "\n")
+            sb_xss = io.StringIO(json.dumps({"prompt_id": xss_1, "correct": 1, "subject": xss_2}) + "\n")
+            rep_xss = compare_rollouts(sa_xss, sb_xss, group_field="subject", include_all_prompts=True)
+            html_xss = render_html_report("compare", rep_xss)
+            self.assertNotIn("<img src=x", html_xss)
+            self.assertNotIn("<svg onload=", html_xss)
+            self.assertNotIn("</script><img", html_xss)
+            self.assertIn("UNCHANGED", html_xss)
+
+    def test_orphaned_suffixed_result_key_diagnostic_standalone_and_grouped(self) -> None:
+        """Standalone & grouped -1 renamed configs with only suffixed result key `t-1` fail closed and surface orphaned_suffixed_result_key."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+
+            # 1. Standalone with ONLY "t-1" in results (no canonical "t" slot) -> absent_from_results + orphaned_suffixed_result_key="t-1"
+            p_sa = d / "results_orphan_sa.json"
+            p_sa.write_text(
+                json.dumps({
+                    "model_name": "demo/orphan-sa",
+                    "group_subtasks": {},
+                    "results": {
+                        "t-1": {"acc,none": 0.75},
+                        "ok_task": {"acc,none": 0.50},
+                    },
+                    "configs": {
+                        "t-1": {"task": "t"},
+                        "ok_task": {"task": "ok_task"},
+                    },
+                    "n-samples": {
+                        "t-1": {"effective": 4},
+                        "ok_task": {"effective": 4},
+                    },
+                    "task_hashes": {},
+                }),
+                encoding="utf-8",
+            )
+            res_sa = _run_cli("omissions", str(p_sa), "--json")
+            self.assertEqual(res_sa.returncode, 1, res_sa.stderr)
+            out_sa = json.loads(res_sa.stdout)
+            self.assertFalse(out_sa["passed"])
+            rep_sa = out_sa["reports"][0]
+            self.assertEqual(rep_sa["status"], "incomplete")
+            self.assertEqual(rep_sa["declared_tasks"], 2)
+            self.assertEqual(len(rep_sa["missing"]), 1)
+            miss_sa = rep_sa["missing"][0]
+            self.assertEqual(miss_sa["task"], "t")
+            self.assertEqual(miss_sa["config_key"], "t-1")
+            self.assertEqual(miss_sa["reason"], "absent_from_results")
+            self.assertEqual(miss_sa["orphaned_suffixed_result_key"], "t-1")
+            self.assertEqual(len(rep_sa["renamed_configs"]), 1)
+
+            # CLI text and HTML output surface the orphaned result key cleanly
+            res_txt = _run_cli("omissions", str(p_sa))
+            self.assertEqual(res_txt.returncode, 1)
+            self.assertIn("orphaned_result_key=t-1", res_txt.stdout)
+            html_sa = render_html_report("omissions", out_sa)
+            self.assertIn("orphaned result key: t-1", html_sa)
+
+            # 2. Control: truly absent task with -1 config (neither "t" nor "t-1" in results) omits orphaned_suffixed_result_key
+            p_abs = d / "results_true_absent.json"
+            p_abs.write_text(
+                json.dumps({
+                    "model_name": "demo/true-absent",
+                    "group_subtasks": {},
+                    "results": {"ok_task": {"acc,none": 0.50}},
+                    "configs": {"t-1": {"task": "t"}, "ok_task": {"task": "ok_task"}},
+                    "n-samples": {"t-1": {"effective": 4}, "ok_task": {"effective": 4}},
+                    "task_hashes": {},
+                }),
+                encoding="utf-8",
+            )
+            rep_abs = audit_lm_eval_file(p_abs)[0]
+            self.assertEqual(rep_abs["missing"][0]["reason"], "absent_from_results")
+            self.assertNotIn("orphaned_suffixed_result_key", rep_abs["missing"][0])
+
+            # 3. Grouped mode with only "t-1" in results (no canonical "t" slot) also surfaces orphaned_suffixed_result_key
+            p_grp = d / "results_orphan_grp.json"
+            p_grp.write_text(
+                json.dumps({
+                    "model_name": "demo/orphan-grp",
+                    "group_subtasks": {"g": ["t", "ok_task"]},
+                    "results": {
+                        "g": {"acc,none": 0.50},
+                        "t-1": {"acc,none": 0.75},
+                        "ok_task": {"acc,none": 0.50},
+                    },
+                    "configs": {"t-1": {"task": "t"}, "ok_task": {"task": "ok_task"}},
+                    "n-samples": {"t-1": {"effective": 4}, "ok_task": {"effective": 4}},
+                }),
+                encoding="utf-8",
+            )
+            rep_grp = audit_lm_eval_file(p_grp, group="g", metric="acc,none")[0]
+            self.assertEqual(rep_grp["status"], "incomplete")
+            self.assertEqual(rep_grp["missing"][0]["reason"], "absent_from_results")
+            self.assertEqual(rep_grp["missing"][0]["orphaned_suffixed_result_key"], "t-1")
+
+            # 4. XSS payload in orphaned_suffixed_result_key is strictly escaped in HTML
+            xss_k = '</script><img src=x onerror=alert(1)>'
+            p_xss = d / "results_orphan_xss.json"
+            p_xss.write_text(
+                json.dumps({
+                    "model_name": "demo/orphan-xss",
+                    "group_subtasks": {},
+                    "results": {xss_k: {"acc,none": 0.5}},
+                    "configs": {xss_k: {"task": "t"}},
+                    "n-samples": {xss_k: {"effective": 4}},
+                    "task_hashes": {},
+                }),
+                encoding="utf-8",
+            )
+            html_ox = render_html_report("omissions", audit_path(p_xss))
+            self.assertNotIn("<img src=x", html_ox)
+            self.assertNotIn("</script><img", html_ox)
+
+    def test_compare_html_all_prompts_validation_and_unscored_edge_cases(self) -> None:
+        """include_all_prompts validates bool type and handles unscored runs cleanly."""
+        from evalcheck.compare import compare_rollouts
+
+        sa = io.StringIO('{"prompt_id":"p1","finish_reason":"stop","extracted":"42"}\n')
+        sb = io.StringIO('{"prompt_id":"p1","finish_reason":"stop","extracted":"42"}\n')
+        rep_unscored = compare_rollouts(sa, sb, include_all_prompts=True)
+        self.assertTrue(rep_unscored["passed"])
+        self.assertEqual(rep_unscored["prompt_deltas"]["all_prompts"], [])
+        self.assertEqual(rep_unscored["prompt_deltas"]["all_prompts_total"], 0)
+        self.assertFalse(rep_unscored["prompt_deltas"]["all_prompts_truncated"])
+        html_u = render_html_report("compare", rep_unscored)
+        self.assertIn("No scored matched prompts recorded.", html_u)
+
+        with self.assertRaisesRegex(ValueError, "include_all_prompts"):
+            compare_rollouts(
+                io.StringIO('{"prompt_id":"p1","correct":1}\n'),
+                io.StringIO('{"prompt_id":"p1","correct":1}\n'),
+                include_all_prompts="yes",  # type: ignore[arg-type]
+            )
+
+    def test_pep561_py_typed_marker_and_package_metadata(self) -> None:
+        """PEP 561 py.typed marker ships inside the evalcheck package and pyproject.toml metadata matches v0.7.0."""
+        import evalcheck
+
+        self.assertEqual(evalcheck.__version__, "0.7.0")
+        pkg_dir = Path(evalcheck.__file__).resolve().parent
+        self.assertTrue((pkg_dir / "py.typed").is_file(), f"py.typed missing in {pkg_dir}")
+        pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('version = "0.7.0"', pyproject_txt)
+        self.assertIn('Homepage = "https://nabilazim.com/checks.html"', pyproject_txt)
 
 
 if __name__ == "__main__":

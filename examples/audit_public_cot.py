@@ -771,6 +771,7 @@ def run_public_audit(
                 run_a_label=f"{DATASET_ID} ({split_name}) priority-50 regex-first screen",
                 run_b_label=f"{DATASET_ID} ({split_name}) post-</think> 0..999 \\boxed{{}}",
                 top_n=10,
+                include_all_prompts=(compare_html is not None),
             )
             arch_prompt_rows = [
                 {"prompt_id": f"{split_name}_{m['row_idx']:03d}", "score": m["lighteval_count_on_grid"] / m["k"]}

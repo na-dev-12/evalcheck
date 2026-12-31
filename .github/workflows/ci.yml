@@ -34,6 +34,7 @@ jobs:
           assert dist.version == evalcheck.__version__
           files = [str(f) for f in (dist.files or [])]
           assert any(f.endswith("LICENSE") for f in files), f"LICENSE missing from installed dist: {files}"
+          assert any(f.endswith("evalcheck/py.typed") for f in files), f"py.typed missing from installed dist: {files}"
           for fn in (
               "audit_path",
               "audit_rollouts",
@@ -181,7 +182,7 @@ jobs:
           target: examples/fixtures/rollouts_compare_a.jsonl
           target-b: examples/fixtures/rollouts_compare_b.jsonl
           html-out: ${{ runner.temp }}/compare-action-report.html
-          extra-args: "--group-field subject --max-truncation-increase 0.05"
+          extra-args: "--group-field subject --max-truncation-increase 0.05 --html-all-prompts"
 
       - name: Run reusable action in omissions mode with expected-tasks and html-out (expect fail / exit 1)
         id: expected_tasks_check
@@ -305,7 +306,8 @@ jobs:
           cmp_sum = json.loads(os.environ["CMP_SUMMARY"])
           assert cmp_sum["passed"] is False and cmp_sum["exit_code"] == 1 and cmp_sum["churn_rate"] == 0.5
           cmp_html = Path(os.environ["CMP_HTML"])
-          assert cmp_html.is_file() and "6-Way Error Transition Matrix" in cmp_html.read_text(encoding="utf-8")
+          cmp_html_txt = cmp_html.read_text(encoding="utf-8")
+          assert cmp_html.is_file() and "6-Way Error Transition Matrix" in cmp_html_txt and "All Matched Prompts" in cmp_html_txt
 
           assert os.environ["ET_OUTCOME"] == "failure"
           assert os.environ["ET_PASSED"] == "false"

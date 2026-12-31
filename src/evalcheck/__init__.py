@@ -1,5 +1,5 @@
 """evalcheck: Zero-dependency CI preflight gate for LLM evaluation artifacts."""
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 from evalcheck.compare import compare_rollouts, compare_rollouts_files
 from evalcheck.html_report import render_html_report, write_html_report

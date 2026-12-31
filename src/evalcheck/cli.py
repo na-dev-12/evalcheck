@@ -101,7 +101,12 @@ def _cmd_omissions(args: argparse.Namespace) -> int:
                     f"({item['scored_rows']:,}/{item['declared_rows']:,} rows){bin_suffix}"
                 )
                 for miss in item["missing"]:
-                    extra = f" logged_correct={miss['logged_correct']}" if "logged_correct" in miss else ""
+                    extra_parts = []
+                    if "logged_correct" in miss:
+                        extra_parts.append(f"logged_correct={miss['logged_correct']}")
+                    if "orphaned_suffixed_result_key" in miss:
+                        extra_parts.append(f"orphaned_result_key={miss['orphaned_suffixed_result_key']}")
+                    extra = (" " + " ".join(extra_parts)) if extra_parts else ""
                     print(
                         f"      missing: {miss['task']} ({miss['reason']}, config={miss['config_key']}, "
                         f"rows={miss['effective_rows']}{extra})"
@@ -130,7 +135,12 @@ def _cmd_omissions(args: argparse.Namespace) -> int:
                     f"published={pub_str}"
                 )
                 for miss in item["missing"]:
-                    extra = f" logged_correct={miss['logged_correct']}" if "logged_correct" in miss else ""
+                    extra_parts = []
+                    if "logged_correct" in miss:
+                        extra_parts.append(f"logged_correct={miss['logged_correct']}")
+                    if "orphaned_suffixed_result_key" in miss:
+                        extra_parts.append(f"orphaned_result_key={miss['orphaned_suffixed_result_key']}")
+                    extra = (" " + " ".join(extra_parts)) if extra_parts else ""
                     print(
                         f"      missing: {miss['task']} ({miss['reason']}, config={miss['config_key']}, "
                         f"rows={miss['effective_rows']}{extra})"
@@ -139,6 +149,12 @@ def _cmd_omissions(args: argparse.Namespace) -> int:
                     print(f"      missing child group: {cg['group']} ({cg['reason']})")
                 for icg in item.get("invalid_child_groups", []):
                     print(f"      child group mismatch: {icg['group']} (published={icg['published']:.6f})")
+                for im in item.get("integer_count_mismatches", []):
+                    print(
+                        f"      integer-count mismatch: {im['task']} [{im['metric']}] "
+                        f"val={im['value']:.8f} != {im['nearest_count']}/{im['effective_rows']} "
+                        f"(err={im['abs_error']:.3e})"
+                    )
                 for rc in item.get("renamed_configs", []):
                     print(f"      renamed config: {rc['task']} -> {rc['config_key']}")
                 if "samples_verified" in item:
@@ -543,6 +559,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             pairing=args.pairing,
             group_field=args.group_field,
             top_n=args.top_n,
+            include_all_prompts=args.html_all_prompts,
             fail_on_coverage_mismatch=args.fail_on_coverage_mismatch,
             fail_on_regression=args.fail_on_regression,
             alpha=args.alpha,
@@ -957,6 +974,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cmp.add_argument("--group-field", help="Optional metadata field for Liang-Zeger cluster-robust SE across groups")
     p_cmp.add_argument("--top-n", type=int, default=5, help="Max worst per-prompt regressions to report (default: 5)")
+    p_cmp.add_argument(
+        "--html-all-prompts",
+        action="store_true",
+        help="Include all matched prompts (including unchanged, capped at 5,000) in prompt_deltas.all_prompts and the --html-out interactive table",
+    )
     cov_group = p_cmp.add_mutually_exclusive_group()
     cov_group.add_argument(
         "--fail-on-coverage-mismatch",

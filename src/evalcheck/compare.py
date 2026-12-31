@@ -59,6 +59,7 @@ _STRICT_SCALAR_TOKEN_KEYS = frozenset({
 })
 
 _Z_CRIT_95 = 1.959963984540054
+MAX_ALL_PROMPTS = 5000
 
 
 def _validate_alpha(alpha: float) -> float:
@@ -575,6 +576,7 @@ def compare_rollouts(
     pairing: str = "auto",
     group_field: str | None = None,
     top_n: int = 5,
+    include_all_prompts: bool = False,
     fail_on_coverage_mismatch: bool = True,
     fail_on_regression: bool = False,
     alpha: float = 0.05,
@@ -586,6 +588,8 @@ def compare_rollouts(
     if pairing not in ("auto", "exact", "prompt"):
         raise ValueError(f"pairing must be 'auto', 'exact', or 'prompt', got {pairing!r}")
     _validate_nonneg_int(top_n, "top_n")
+    if not isinstance(include_all_prompts, bool):
+        raise ValueError(f"include_all_prompts must be a boolean, got {include_all_prompts!r}")
     alpha = _validate_alpha(alpha)
     _validate_rate(tolerance, "tolerance")
     if tolerance is not None and not fail_on_regression:
@@ -1306,9 +1310,11 @@ def compare_rollouts(
     # Top-N worst regressions and top-N improvements
     regressed_prompts = [p for p in prompt_rows_summary if p["delta"] < 0.0]
     improved_prompts = [p for p in prompt_rows_summary if p["delta"] > 0.0]
-    unchanged_count = len(prompt_rows_summary) - len(regressed_prompts) - len(improved_prompts)
+    unchanged_prompts = [p for p in prompt_rows_summary if p["delta"] == 0.0]
+    unchanged_count = len(unchanged_prompts)
     regressed_prompts.sort(key=lambda p: (p["delta"], -(p.get("regressions") or 0), p["prompt_id"]))
     improved_prompts.sort(key=lambda p: (-p["delta"], -(p.get("repairs") or 0), p["prompt_id"]))
+    unchanged_prompts.sort(key=lambda p: (-(p.get("wrong_a_to_wrong_b") or 0), p["prompt_id"]))
 
     prompt_deltas_report: dict[str, Any] = {
         "total_matched_prompts": n_matched_prompts,
@@ -1320,6 +1326,12 @@ def compare_rollouts(
         "top_regressions": regressed_prompts[:top_n],
         "top_improvements": improved_prompts[:top_n],
     }
+    if include_all_prompts:
+        all_sorted = regressed_prompts + improved_prompts + unchanged_prompts
+        prompt_deltas_report["all_prompts"] = all_sorted[:MAX_ALL_PROMPTS]
+        prompt_deltas_report["all_prompts_total"] = len(all_sorted)
+        prompt_deltas_report["all_prompts_truncated"] = len(all_sorted) > MAX_ALL_PROMPTS
+        prompt_deltas_report["all_prompts_cap"] = MAX_ALL_PROMPTS
 
     # Evaluate CI gates (fail closed)
     gate_failures: list[str] = []
@@ -1445,6 +1457,7 @@ def compare_rollouts_files(
     pairing: str = "auto",
     group_field: str | None = None,
     top_n: int = 5,
+    include_all_prompts: bool = False,
     fail_on_coverage_mismatch: bool = True,
     fail_on_regression: bool = False,
     alpha: float = 0.05,
@@ -1464,6 +1477,7 @@ def compare_rollouts_files(
             pairing=pairing,
             group_field=group_field,
             top_n=top_n,
+            include_all_prompts=include_all_prompts,
             fail_on_coverage_mismatch=fail_on_coverage_mismatch,
             fail_on_regression=fail_on_regression,
             alpha=alpha,

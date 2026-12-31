@@ -53,7 +53,7 @@ inputs:
     required: false
     default: "3.12"
   extra-args:
-    description: "Additional CLI flags parsed with shlex.split (never evaluated by a shell)."
+    description: "Additional CLI flags parsed with shlex.split (never evaluated by a shell), e.g. '--html-all-prompts --fail-on-regression' in compare mode."
     required: false
     default: ""
 

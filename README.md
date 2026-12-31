@@ -18,9 +18,9 @@ Pure Python standard library (the optional Git archive example script also invok
 
 ## Subcommands
 
-- **`evalcheck omissions`** — catches silent task omissions, `-1` suffix-shadowed configs, binary `[0, 1]` / integer-count mismatches, and aggregate drift across grouped or standalone group-less `lm-eval`, `OLMES`, and `LightEval` runs (supports `--expected-tasks`, `--check-sample-roster`, `--samples`, and `--html-out`).
+- **`evalcheck omissions`** — catches silent task omissions, `-1` suffix-shadowed configs (including orphaned suffixed result keys), binary `[0, 1]` / per-leaf integer-count mismatches, and aggregate drift across grouped or standalone group-less `lm-eval`, `OLMES`, and `LightEval` runs (supports `--expected-tasks`, run-wide `--check-sample-roster`, `--samples`, and `--html-out`).
 - **`evalcheck rollout`** — audits generative/CoT JSONL rollout logs for `pass@k` budget completeness, `finish_reason` truncation vs clean-stop extraction gaps, selective coverage, binary Brier/10-bin ECE calibration, and transition churn (supports `--html-out`).
-- **`evalcheck compare`** — pairs baseline vs candidate JSONL runs (`k=1` or `k>1`) with fail-closed coverage gates, exact two-sided McNemar and prompt/group-clustered Student-`t` tests (`--group-field`), 6-way transition / consistency-mirage decomposition, truncation/parse-fail shift gates, and interactive HTML diff reports (`--html-out`).
+- **`evalcheck compare`** — pairs baseline vs candidate JSONL runs (`k=1` or `k>1`) with fail-closed coverage gates, exact two-sided McNemar and prompt/group-clustered Student-`t` tests (`--group-field`), 6-way transition / consistency-mirage decomposition, truncation/parse-fail shift gates, and interactive HTML diff reports (`--html-out`, `--html-all-prompts`).
 - **`evalcheck stability`** — computes exact rational leave-1-out and leave-2-out rank reversals, duplicate-model collapsing (`--dedupe`), task-clustered SEs with Student-`t` cutoffs, equal-weight Cauchy-Schwarz bounds, and mean-scale `--min-margin` filtering (supports `--html-out`).
 - **`evalcheck ties`** — separates binary64 tie ordering from exact rational (`Fraction`) arithmetic, gates global and per-subject tie collapse (`--fail-on-collapse`), simulates vocab-order masking (`--token-ids`), and audits paired-run switch dependence (`--paired`; supports `--html-out`).
 - **`evalcheck check`** — unified CI preflight gate running `omissions`, multi-run `stability` (bound to the validated aggregation rule on grouped runs; skipped cleanly on standalone runs), optional `--rollouts`, and `--html-out`.
@@ -32,9 +32,9 @@ Install directly from GitHub (do not run bare `pip install evalcheck`, as that P
 ```sh
 pip install "git+https://github.com/na-dev-12/evalcheck.git"
 # or pin a release tag:
-pip install "git+https://github.com/na-dev-12/evalcheck.git@v0.6.0"
+pip install "git+https://github.com/na-dev-12/evalcheck.git@v0.7.0"
 # or run without installing via uvx:
-uvx --from "git+https://github.com/na-dev-12/evalcheck.git@v0.6.0" evalcheck --help
+uvx --from "git+https://github.com/na-dev-12/evalcheck.git@v0.7.0" evalcheck --help
 ```
 
 Or from a local checkout:
@@ -56,7 +56,7 @@ Top-level Python API exports: `audit_path`, `audit_rollouts`, `audit_rollouts_fi
 Drop `evalcheck` into any CI workflow as a zero-dependency composite action:
 
 ```yaml
-- uses: na-dev-12/evalcheck@v0.6.0
+- uses: na-dev-12/evalcheck@v0.7.0
   with:
     target: results/
     mode: check
@@ -68,13 +68,13 @@ Drop `evalcheck` into any CI workflow as a zero-dependency composite action:
 For paired baseline-vs-candidate regression gating, set `mode: compare` with `target` (baseline JSONL) and `target-b` (candidate JSONL):
 
 ```yaml
-- uses: na-dev-12/evalcheck@v0.6.0
+- uses: na-dev-12/evalcheck@v0.7.0
   with:
     mode: compare
     target: baseline_rollouts.jsonl
     target-b: candidate_rollouts.jsonl
     html-out: compare-report.html
-    extra-args: "--fail-on-regression --max-truncation-increase 0.02 --max-parse-fail-increase 0.02"
+    extra-args: "--fail-on-regression --max-truncation-increase 0.02 --max-parse-fail-increase 0.02 --html-all-prompts"
 ```
 
 The action installs directly from its checked-out path (`pip install --no-deps "$GITHUB_ACTION_PATH"`, avoiding PyPI package-name collisions), passes every input through `env:` without shell interpolation, propagates exit codes (`0` pass, `1` gate failure, `2` malformed input/arguments), writes a step summary, and exports `passed`, `exit-code`, `report-json`, `report-html`, and `summary` outputs. Additional inputs: `target-b` (required for `compare`), `rollouts`, `expect-k`, `max-truncation-rate`, `max-parse-fail-rate`, `expected-tasks`, `html-out`, `python-version` (default `3.12`), and `extra-args` (parsed with `shlex.split`).
@@ -113,9 +113,9 @@ evalcheck compare examples/fixtures/rollouts_compare_a.jsonl examples/fixtures/r
 
 ## Input contracts
 
-- **`omissions`**: `lm-eval` `results_*.json` (or directory), `OLMES` directory / parent directory / `metrics-all.jsonl` / `task-*-metrics.json` / `metrics.json`, or `LightEval` `results_*.json`. For `lm-eval` files whose `group_subtasks` contains no non-empty groups (or when `--standalone` is passed), `omissions` and `check` automatically run standalone reconciliation across `configs`, `results`, `n-samples`, `task_hashes`, optional `--expected-tasks` (CSV or newline-delimited file), and optional `--check-sample-roster` (reconciling companion `samples_<config_key>_<stamp>.jsonl` filenames without reading all rows, including mixed grouped + standalone runs), plus binary integer-count compatibility (`|val - round(val * eff) / eff| <= 1e-12`). For an OLMES run directory (or parent), `omissions` and `check` reconcile `metrics-all.jsonl`, `task-*-metrics.json`, and `metrics.json` in any row order, failing with exit `1` on missing summary task names (`missing_from_summary`), repeated summary task names (`duplicate_summary_tasks`), non-finite secondary metrics, or primary-score drift (passing a single file skips cross-file metric reconciliation; a standalone `metrics.json` reports repeats under `duplicate_tasks`). Directories named like result files are skipped cleanly across `omissions`, `stability`, and `check`, while malformed JSON files, damaged candidate schemas, broken result/prediction symlinks, and mixed-format directories return exit `2`. Pass `--html-out <path>` on any subcommand (`omissions`, `compare`, `rollout`, `stability`, `ties`, or `check`) for a self-contained zero-CDN interactive HTML report (strictly HTML/JSON escaped).
+- **`omissions`**: `lm-eval` `results_*.json` (or directory), `OLMES` directory / parent directory / `metrics-all.jsonl` / `task-*-metrics.json` / `metrics.json`, or `LightEval` `results_*.json`. For `lm-eval`, `omissions` and `check` reconcile grouped, standalone group-less (`--standalone` or empty `group_subtasks`), and hybrid mixed runs across `configs`, `results`, `n-samples`, `task_hashes`, optional `--expected-tasks` (CSV or newline-delimited file), and run-wide `--check-sample-roster` (reconciling companion `samples_<config_key>_<stamp>.jsonl` filenames across the target group, sibling groups, and standalone tasks without reading all rows), verify per-leaf binary integer-count compatibility (`|val - round(val * eff) / eff| <= 1e-12`, guarded against `repeats != 1`, `process_results`, and non-`mean` aggregations) in both standalone and grouped modes, and surface `orphaned_suffixed_result_key` diagnostics when `-1`-renamed tasks have only a suffixed `results` entry. For an OLMES run directory (or parent), `omissions` and `check` reconcile `metrics-all.jsonl`, `task-*-metrics.json`, and `metrics.json` in any row order, failing with exit `1` on missing summary task names (`missing_from_summary`), repeated summary task names (`duplicate_summary_tasks`), non-finite secondary metrics, or primary-score drift (passing a single file skips cross-file metric reconciliation; a standalone `metrics.json` reports repeats under `duplicate_tasks`). Directories named like result files are skipped cleanly across `omissions`, `stability`, and `check`, while malformed JSON files, damaged candidate schemas, broken result/prediction symlinks, and mixed-format directories return exit `2`. Pass `--html-out <path>` on any subcommand (`omissions`, `compare`, `rollout`, `stability`, `ties`, or `check`) for a self-contained zero-CDN interactive HTML report (strictly HTML/JSON escaped).
 - **`rollout`**: JSONL with one object per rollout: `prompt_id`/`doc_id`/`id`, optional scalar `sample_id`/`rollout_id`, optional binary `correct` or `[0, 1]` `score` (omit both for unscored structural audits), `finish_reason`, `extracted`/`extracted_answer` or explicit `parse_failed`, `abstained`, `confidence` (binary targets only), and `before_correct`/`before_choice`/`after_choice`. Requested `--max-truncation-rate` and `--max-parse-fail-rate` gates fail closed if telemetry is missing or `finish_reason` is unrecognized.
-- **`compare`**: Two JSONL rollout/prediction files (`run_a` baseline, `run_b` candidate) matching the `rollout` schema (`prompt_id`/`doc_id`/`id`, optional `sample_id`/`rollout_id`, `correct` or `[0, 1]` `score`, optional extracted/predicted answer, `finish_reason`, token counts, and optional `--group-field` cluster label). `--pairing auto` pairs `(prompt_id, sample_id)` when `sample_id` is present on both runs (assuming coupled trajectories/seeds, e.g., comparing extractors or verifiers on shared rollouts); pass `--pairing prompt` for uncoupled multi-rollout stochastic draws. Fails closed by default (`exit 1`) on missing/extra prompts, duplicate keys, or mismatched rollout counts `k` unless `--allow-coverage-mismatch` is passed; `--max-truncation-increase` and `--max-parse-fail-increase` fail closed when telemetry is missing or unrecognized.
+- **`compare`**: Two JSONL rollout/prediction files (`run_a` baseline, `run_b` candidate) matching the `rollout` schema (`prompt_id`/`doc_id`/`id`, optional `sample_id`/`rollout_id`, `correct` or `[0, 1]` `score`, optional extracted/predicted answer, `finish_reason`, token counts, and optional `--group-field` cluster label). `--pairing auto` pairs `(prompt_id, sample_id)` when `sample_id` is present on both runs (assuming coupled trajectories/seeds, e.g., comparing extractors or verifiers on shared rollouts); pass `--pairing prompt` for uncoupled multi-rollout stochastic draws. Fails closed by default (`exit 1`) on missing/extra prompts, duplicate keys, or mismatched rollout counts `k` unless `--allow-coverage-mismatch` is passed; `--max-truncation-increase` and `--max-parse-fail-increase` fail closed when telemetry is missing or unrecognized. Pass `--html-all-prompts` to embed every matched prompt (including unchanged rows, capped at `5,000`) into `prompt_deltas.all_prompts` and the interactive `--html-out` search/sort table.
 - **`stability`**: Complete balanced long-form CSV/TSV (`--run-col`, `--task-col`, `--score-col`, optional `--model-col`), wide-form CSV/TSV (`run,task1,task2,...`), or an `lm-eval` directory (`--group`, `--metric`, `--weighting equal|effective`). `--min-margin` is measured on the benchmark mean scale (e.g., `0.01` = 1 percentage point on `[0, 1]` accuracy tables, or `1.0` answer/task on 100-item count tables).
 - **`ties`**:
   - Single-run TSV: `id<TAB>gold<TAB>[subject<TAB>]<label1><TAB><label2>...`
@@ -125,7 +125,7 @@ evalcheck compare examples/fixtures/rollouts_compare_a.jsonl examples/fixtures/r
 
 ## Reproducible audits on pinned public Hugging Face archives
 
-Companion Hugging Face dataset: [`nabilbw/llm-eval-quant-regressions`](https://huggingface.co/datasets/nabilbw/llm-eval-quant-regressions) (8 configs, 4,957 rows, 5 synthetic binary fixtures; see the dataset card for per-subset license terms) bundles the structured CoT rollout receipts, Global PIQA omission and leave-2-out sensitivity tables, and paired `quantcheck` regression artifacts.
+Companion Hugging Face dataset: [`nabilbw/llm-eval-quant-regressions`](https://huggingface.co/datasets/nabilbw/llm-eval-quant-regressions) (`8` configs, `4,957` rows, `5` synthetic binary fixtures; Apache-2.0 for original contributions, with mixed upstream/derived archive terms documented in its `LICENSE` and dataset card) bundles the structured CoT rollout receipts, Global PIQA omission and leave-2-out sensitivity tables, and paired `quantcheck` regression artifacts.
 
 ### 1. Public CoT rollout audit: `open-r1/OpenR1-Distill-7B` (`5,840` rollouts)
 
@@ -260,7 +260,12 @@ In `v0.5.0`, all `40 / 40` MultiBLiMP reports exited `2` (`no non-empty groups f
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-132 unit, brute-force oracle, golden-schema, and upstream-contract tests cover the hero fixture transcript, grouped, standalone group-less, and hybrid mixed grouped+standalone `lm-eval` auditing (nested `group_subtasks`, cycle detection, `--standalone`, `--expected-tasks` CSV/roster files, `--check-sample-roster` across standalone, grouped, and mixed grouped+standalone runs, binary integer-count compatibility, binary `[0, 1]` domain checks alongside large-perplexity relative tolerance, and upstream-aligned multi-filter sample hash chains including heterogeneous dropped-task fallbacks), OLMES/LightEval schema contracts (bidirectional `metrics-all.jsonl`/`metrics.json` reconciliation, directory-name and broken-symlink handling, explicit `|<fewshot>` variant preservation, and root mixed-format detection), self-contained interactive HTML report generation across all six commands and strict XSS escaping (`</script><img onerror=...>`, `"><svg onload=...>`), IEEE-754 BF16/FP16 output-grid compatibility, binary64 vs exact `Fraction` tie and raw-nat bounds, cross-run Git archive alignment and study-table export, weighted/unweighted leave-`k`-out stability with exact zero-residual checking and `check` weighting binding (including standalone stability skip), rollout telemetry/abstention contracts, paired `compare` exact McNemar/prompt-clustered/Liang-Zeger math, consistency-mirage decomposition, group-level breakdowns, and coverage/regression/shift gates, the public CoT and MultiBLiMP adapters, and the composite GitHub Action (`action.yml`) shell-injection and exit-code contracts.
+138 unit, brute-force oracle, golden-schema, and upstream-contract tests cover:
+
+- **Harness omissions & reconciliation:** hero fixture transcript, grouped, standalone group-less, and hybrid mixed `lm-eval` auditing (nested `group_subtasks`, cycle detection, `--standalone`, `--expected-tasks` CSV/roster files, run-wide `--check-sample-roster` across target groups, sibling groups, and standalone tasks, per-leaf binary integer-count compatibility in both standalone and grouped modes including compensating two-leaf edits, orphaned `-1` suffixed result-key diagnostics, and upstream-aligned multi-filter sample hash chains), plus OLMES/LightEval contracts (bidirectional `metrics-all.jsonl`/`metrics.json` reconciliation, broken-symlink and directory-name handling, explicit `|<fewshot>` variant preservation, and mixed-format rejection).
+- **Rollouts & paired comparisons:** rollout termination/extraction/abstention/calibration contracts, paired `compare` exact McNemar, prompt-clustered and Liang-Zeger cluster-robust Student-`t` tests, 6-way consistency-mirage decomposition, group-level breakdowns, coverage/regression/shift gates, and `--html-all-prompts` full-benchmark interactive tables with DOM caps.
+- **Ties, stability & archive adapters:** IEEE-754 BF16/FP16 float-grid compatibility, binary64 vs exact `Fraction` tie and raw-nat bounds, cross-run Git archive alignment and study-table export, weighted/unweighted leave-`k`-out stability with exact zero-residual checks and `check` weighting binding (including standalone stability skip), and offline tests for the public CoT and MultiBLiMP adapters.
+- **HTML security, packaging & CI Action:** self-contained interactive HTML rendering across all six subcommands with strict HTML/JSON XSS escaping (`</script><img onerror=...>`, `"><svg onload=...>`), PEP 561 `py.typed` marker and package metadata checks, and composite GitHub Action (`action.yml`) shell-injection and exit-code contracts.
 
 ## License
 

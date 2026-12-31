@@ -100,15 +100,18 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 
 def _status_badge(status: str) -> str:
     st = str(status).lower()
-    if st in ("ok", "pass", "passed", "executed"):
+    if st in ("ok", "pass", "passed", "executed", "improvement"):
         cls = "badge-pass"
-    elif st in ("incomplete", "mismatch", "fail", "failed", "error"):
+    elif st in ("incomplete", "mismatch", "fail", "failed", "error", "regression"):
         cls = "badge-fail"
     elif st in ("renamed_keys", "warn", "warning", "mirage"):
         cls = "badge-warn"
     else:
         cls = "badge-neutral"
     return f'<span class="badge {cls}">{_esc(status.upper())}</span>'
+
+
+HTML_PROMPT_TABLE_CAP = 5000
 
 
 _CSS = """
@@ -1282,10 +1285,25 @@ def render_compare_html(report: dict[str, Any]) -> str:
             "</section>"
         )
 
-    # Searchable, Sortable Per-Prompt Regressions & Improvements Table
-    top_reg = list(pd.get("top_regressions") or [])
-    top_imp = list(pd.get("top_improvements") or [])
-    combined_prompts = [(p, "regression") for p in top_reg] + [(p, "improvement") for p in top_imp]
+    # Searchable, Sortable Per-Prompt Table (all matched prompts when --html-all-prompts was enabled, else top-N)
+    all_prompts_raw = pd.get("all_prompts")
+    use_all_prompts = isinstance(all_prompts_raw, list)
+    if use_all_prompts:
+        capped_prompts = [p for p in all_prompts_raw[:HTML_PROMPT_TABLE_CAP] if isinstance(p, dict)]
+        combined_prompts: list[tuple[dict[str, Any], str]] = []
+        for p in capped_prompts:
+            d_val = _safe_float(p.get("delta"), 0.0)
+            if d_val < 0.0:
+                kind = "regression"
+            elif d_val > 0.0:
+                kind = "improvement"
+            else:
+                kind = "unchanged"
+            combined_prompts.append((p, kind))
+    else:
+        top_reg = [p for p in (pd.get("top_regressions") or []) if isinstance(p, dict)]
+        top_imp = [p for p in (pd.get("top_improvements") or []) if isinstance(p, dict)]
+        combined_prompts = [(p, "regression") for p in top_reg] + [(p, "improvement") for p in top_imp]
     has_group_col = any("group" in p for p, _ in combined_prompts)
     has_pair_cols = any("repairs" in p for p, _ in combined_prompts)
 
@@ -1315,12 +1333,13 @@ def render_compare_html(report: dict[str, Any]) -> str:
             )
         trunc_d = _safe_int(p.get("b_truncated"), 0) - _safe_int(p.get("a_truncated"), 0)
         pf_d = _safe_int(p.get("b_parse_failed"), 0) - _safe_int(p.get("a_parse_failed"), 0)
+        dir_label = "REGRESSION" if kind == "regression" else ("IMPROVEMENT" if kind == "improvement" else "UNCHANGED")
         search_tok = f"{p.get('prompt_id', '')} {p.get('group', '')} {kind}"
         p_trs.append(
             f'<tr data-filter="{kind}" data-search="{_esc(search_tok)}">'
             f'<td class="mono">{_esc(p.get("prompt_id"))}</td>'
             f"{grp_td}"
-            f'<td>{_status_badge("REGRESSION" if kind == "regression" else "IMPROVEMENT")}</td>'
+            f"<td>{_status_badge(dir_label)}</td>"
             f'<td class="num" data-val="{roll_num}">{roll_disp}</td>'
             f'<td class="num" data-val="{_safe_float(p.get("run_a_rate"), 0.0):.6f}">{_esc(_fmt_pct(p.get("run_a_rate"), 1))}</td>'
             f'<td class="num" data-val="{_safe_float(p.get("run_b_rate"), 0.0):.6f}">{_esc(_fmt_pct(p.get("run_b_rate"), 1))}</td>'
@@ -1340,6 +1359,11 @@ def render_compare_html(report: dict[str, Any]) -> str:
         if has_pair_cols
         else ""
     )
+    empty_prompt_msg = (
+        "No scored matched prompts recorded."
+        if use_all_prompts
+        else "No per-prompt accuracy regressions or improvements recorded."
+    )
     prompt_body = (
         '<div class="table-wrap"><table><thead><tr>'
         '<th class="sortable">Prompt ID<span class="sort-ind">↕</span></th>'
@@ -1356,21 +1380,35 @@ def render_compare_html(report: dict[str, Any]) -> str:
         "</tr></thead>"
         f'<tbody>{"".join(p_trs)}</tbody></table></div>'
         if p_trs
-        else '<div class="empty-state">No per-prompt accuracy regressions or improvements recorded.</div>'
+        else f'<div class="empty-state">{empty_prompt_msg}</div>'
     )
-    n_reg_total = _safe_int(pd.get("regressed"), 0)
-    n_imp_total = _safe_int(pd.get("improved"), 0)
-    top_n_disp = _esc(pd.get("top_n", 5))
-    prompts_truncated = (len(top_reg) < n_reg_total) or (len(top_imp) < n_imp_total)
-    trunc_note = (
-        f" &middot; Showing top {top_n_disp} regressions/improvements; pass --top-n for more"
-        if prompts_truncated
-        else f" (showing up to top-{top_n_disp} each)"
-    )
+    if use_all_prompts:
+        total_all = _safe_int(pd.get("all_prompts_total"), len(all_prompts_raw))
+        was_capped = bool(pd.get("all_prompts_truncated")) or len(all_prompts_raw) > HTML_PROMPT_TABLE_CAP
+        cap_shown = len(combined_prompts)
+        prompt_title = "All Matched Prompts"
+        trunc_note = (
+            f" &middot; Showing first {cap_shown:,} of {total_all:,} prompts (capped for browser performance)"
+            if was_capped
+            else f" &middot; Showing all {cap_shown:,} matched prompts"
+        )
+        unchanged_btn = '<button type="button" class="btn" data-table-filter="unchanged">Unchanged</button>'
+    else:
+        n_reg_total = _safe_int(pd.get("regressed"), 0)
+        n_imp_total = _safe_int(pd.get("improved"), 0)
+        top_n_disp = _esc(pd.get("top_n", 5))
+        prompts_truncated = (len(top_reg) < n_reg_total) or (len(top_imp) < n_imp_total)
+        prompt_title = "Per-Prompt Regressions &amp; Improvements"
+        trunc_note = (
+            f" &middot; Showing top {top_n_disp} regressions/improvements; pass --top-n for more"
+            if prompts_truncated
+            else f" (showing up to top-{top_n_disp} each)"
+        )
+        unchanged_btn = ""
     parts.append(
         '<section class="card" data-table-container>'
         '<div class="card-head">'
-        "<h2>Per-Prompt Regressions &amp; Improvements</h2>"
+        f"<h2>{prompt_title}</h2>"
         f'<span class="card-sub">Regressed: {_esc(_fmt_int(pd.get("regressed")))} &middot; Improved: {_esc(_fmt_int(pd.get("improved")))} '
         f'&middot; Unchanged: {_esc(_fmt_int(pd.get("unchanged")))}{trunc_note}</span>'
         "</div>"
@@ -1380,6 +1418,7 @@ def render_compare_html(report: dict[str, Any]) -> str:
         '<button type="button" class="btn active" data-table-filter="all">All</button>'
         '<button type="button" class="btn" data-table-filter="regression">Regressions</button>'
         '<button type="button" class="btn" data-table-filter="improvement">Improvements</button>'
+        f"{unchanged_btn}"
         "</div>"
         '<span class="badge badge-neutral" data-table-count></span>'
         "</div>"
@@ -1622,7 +1661,7 @@ def _render_omissions_sections(report: dict[str, Any], *, include_verdict: bool 
                 "reason": icg.get("reason", "invalid_child_group"),
             })
         for im in r_int_mm:
-            int_mismatch_rows.append({"model": r_model, **im})
+            int_mismatch_rows.append({"model": r_model, "scope": scope_str, **im})
         for rc in r.get("renamed_configs") or []:
             renamed_rows.append({"model": r_model, **rc})
         for iv in r.get("invalid_values") or []:
@@ -1690,6 +1729,8 @@ def _render_omissions_sections(report: dict[str, Any], *, include_verdict: bool 
         m_trs = []
         for m in missing_rows:
             reasons_txt = ", ".join(str(x) for x in m.get("reasons", [m.get("reason", "")]))
+            if m.get("orphaned_suffixed_result_key"):
+                reasons_txt += f" (orphaned result key: {m['orphaned_suffixed_result_key']})"
             m_trs.append(
                 f'<tr data-filter="missing" data-search="{_esc(m.get("model"))} {_esc(m.get("task"))} {_esc(reasons_txt)}">'
                 f'<td class="mono">{_esc(m.get("model"))}</td>'
@@ -1817,7 +1858,7 @@ def _render_omissions_sections(report: dict[str, Any], *, include_verdict: bool 
             im_nr = _safe_float(im.get("nearest_ratio"), 0.0)
             im_err = _safe_float(im.get("abs_error"), 0.0)
             im_trs.append(
-                f'<tr data-filter="mismatch" data-search="{_esc(im.get("model"))} {_esc(im.get("task"))} {_esc(im.get("metric"))}">'
+                f'<tr data-filter="mismatch" data-search="{_esc(im.get("model"))} {_esc(im.get("scope", ""))} {_esc(im.get("task"))} {_esc(im.get("metric"))}">'
                 f'<td class="mono">{_esc(im.get("model"))}</td>'
                 f'<td class="mono">{_esc(im.get("task"))}</td>'
                 f'<td class="mono">{_esc(im.get("metric"))}</td>'

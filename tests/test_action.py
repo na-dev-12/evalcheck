@@ -381,14 +381,20 @@ class TestGitHubAction(unittest.TestCase):
                     "INPUT_TARGET_B": "examples/fixtures/rollouts_compare_b.jsonl",
                     "INPUT_MODE": "compare",
                     "INPUT_HTML_OUT": str(html_cmp),
-                    "INPUT_EXTRA_ARGS": "--group-field subject",
+                    "INPUT_EXTRA_ARGS": "--group-field subject --html-all-prompts",
                 },
                 t / "act_html_cmp",
             )
             self.assertEqual(proc_c.returncode, 0, proc_c.stderr)
             self.assertEqual(out_c["report-html"], str(html_cmp))
             self.assertTrue(html_cmp.is_file())
-            self.assertIn("6-Way Error Transition Matrix", html_cmp.read_text(encoding="utf-8"))
+            cmp_html_text = html_cmp.read_text(encoding="utf-8")
+            self.assertIn("6-Way Error Transition Matrix", cmp_html_text)
+            self.assertIn("All Matched Prompts", cmp_html_text)
+            self.assertIn("Showing all 6 matched prompts", cmp_html_text)
+            self.assertIn("UNCHANGED", cmp_html_text)
+            cmp_json = json.loads(Path(out_c["report-json"]).read_text(encoding="utf-8"))
+            self.assertEqual(len(cmp_json["prompt_deltas"]["all_prompts"]), 6)
 
             html_om = t / "omissions_report.html"
             proc_o, out_o, _ = self._run_action_step(
