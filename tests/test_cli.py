@@ -262,6 +262,16 @@ class TestCLI(unittest.TestCase):
         self.assertTrue(bundled.is_file(), f"demo file missing from the package: {bundled}")
         self.assertEqual(bundled.read_bytes(), fixture.read_bytes())
 
+    def test_incomplete_average_is_explained_in_one_line(self) -> None:
+        fixtures = Path(SRC_DIR).parent / "examples" / "fixtures"
+        line = "the published score is the average of the 2 tasks that have one, not of all 3"
+        bad = _run_cli("omissions", str(fixtures / "lm_eval_omission"), "--group", "demo_suite")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn(line, bad.stdout)
+        clean = _run_cli("omissions", str(fixtures / "lm_eval_clean"), "--group", "demo_suite", "--verbose")
+        self.assertEqual(clean.returncode, 0)
+        self.assertNotIn("the published score is the average of", clean.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
