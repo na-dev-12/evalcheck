@@ -173,6 +173,35 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(chk.returncode, 1)
             self.assertEqual(json.loads(chk.stdout)["omissions"]["limited"]["tasks"], 2)
 
+    def test_group_without_a_score_does_not_abort_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            p.write_text(
+                json.dumps({
+                    "model_name": "m",
+                    "group_subtasks": {"g": ["a", "b"], "tag": ["c", "d"]},
+                    "results": {
+                        "g": {"acc,none": 0.5},
+                        "a": {"acc,none": 0.5},
+                        "b": {"alias": " - b"},
+                        "tag": {"alias": "tag", " ": " "},
+                        "c": {"acc,none": 0.5},
+                        "d": {"f1,none": 0.5},
+                    },
+                    "configs": {k: {"task": k} for k in "abcd"},
+                    "n-samples": {k: {"effective": 10} for k in "abcd"},
+                }),
+                encoding="utf-8",
+            )
+            res = _run_cli("omissions", str(p), "--verbose")
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn("[INCOMPLETE] m | g | acc,none | 1/2 leaf tasks", res.stdout)
+            self.assertIn("missing: b (alias_only", res.stdout)
+            self.assertIn("[OK] m | tag (no group score) | acc,none,f1,none | 2/2 tasks (20/20 rows)", res.stdout)
+
+            only = _run_cli("omissions", str(p), "--group", "tag")
+            self.assertEqual(only.returncode, 0, only.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

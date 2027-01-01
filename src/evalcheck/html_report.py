@@ -1531,7 +1531,11 @@ def _render_omissions_sections(report: dict[str, Any], *, include_verdict: bool 
         r_mode = str(r.get("mode") or r.get("format") or fmt)
         r_group = r.get("group")
         if r_mode == "standalone":
-            scope_str = "standalone"
+            scope_str = (
+                f"{r_group} (no group score)"
+                if r.get("group_aggregate") == "none" and r_group
+                else "standalone"
+            )
             mets = r.get("metrics_checked") or ([r["metric"]] if r.get("metric") else [])
             met_str = ", ".join(str(m) for m in mets) if mets else "n/a"
         elif r.get("format") == "lm-eval":

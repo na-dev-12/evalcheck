@@ -120,8 +120,14 @@ def _cmd_omissions(args: argparse.Namespace) -> int:
                     if item.get("binary_metrics_checked")
                     else ""
                 )
+                # A group that publishes no score of its own is checked task by task, under its own name.
+                scope = (
+                    f"{item['group']} (no group score)"
+                    if item.get("group_aggregate") == "none" and item.get("group")
+                    else "standalone"
+                )
                 print(
-                    f"  [{item['status'].upper()}] {item['model']} | standalone | {mets_str} | "
+                    f"  [{item['status'].upper()}] {item['model']} | {scope} | {mets_str} | "
                     f"{item['scored_tasks']}/{item['declared_tasks']} tasks "
                     f"({item['scored_rows']:,}/{item['declared_rows']:,} rows){bin_suffix}"
                 )

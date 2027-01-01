@@ -381,5 +381,122 @@ class TestRowLimitedRuns(unittest.TestCase):
                 audit_path(p, fail_on_limit=True)
 
 
+def _mixed_payload() -> dict:
+    """One group with a score (`suite`) and one without (`tagonly`), as lm-eval writes them.
+
+    A group defined without `aggregate_metric_list` gets `{"alias": ..., " ": " "}` under
+    `results` and no entry under `groups`.
+    """
+    return {
+        "model_name": "demo/mixed",
+        "group_subtasks": {"suite": ["s_a", "s_b"], "tagonly": ["t_a", "t_b"]},
+        "groups": {"suite": {"acc,none": 0.5}},
+        "results": {
+            "suite": {"acc,none": 0.5, "alias": "suite"},
+            "s_a": {"acc,none": 0.5, "alias": " - s_a"},
+            "s_b": {"alias": " - s_b"},
+            "tagonly": {"alias": "tagonly", " ": " "},
+            "t_a": {"acc,none": 0.25, "alias": " - t_a"},
+            "t_b": {"f1,none": 0.75, "alias": " - t_b"},
+        },
+        "configs": {k: {"task": k} for k in ("s_a", "s_b", "t_a", "t_b")},
+        "n-samples": {k: {"original": 100, "effective": 100} for k in ("s_a", "s_b", "t_a", "t_b")},
+    }
+
+
+class TestGroupsWithoutAggregate(unittest.TestCase):
+    def test_file_with_one_scoreless_group_is_still_checked(self) -> None:
+        """A group with no score must not stop the check of the other groups in the file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            p.write_text(json.dumps(_mixed_payload()), encoding="utf-8")
+            out = audit_path(p)
+            self.assertFalse(out["passed"])
+            by_group = {r["group"]: r for r in out["reports"]}
+            self.assertEqual(sorted(by_group), ["suite", "tagonly"])
+            self.assertEqual(by_group["suite"]["status"], "incomplete")
+            self.assertEqual([m["task"] for m in by_group["suite"]["missing"]], ["s_b"])
+            self.assertEqual(by_group["tagonly"]["status"], "ok")
+            self.assertEqual(by_group["tagonly"]["group_aggregate"], "none")
+            self.assertEqual(by_group["tagonly"]["mode"], "standalone")
+            self.assertEqual(by_group["tagonly"]["scored_tasks"], 2)
+            self.assertEqual(by_group["tagonly"]["declared_rows"], 200)
+
+    def test_scoreless_group_named_with_group_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            p.write_text(json.dumps(_mixed_payload()), encoding="utf-8")
+            out = audit_path(p, group="tagonly")
+            self.assertTrue(out["passed"])
+            self.assertEqual(out["total_checks"], 1)
+            self.assertEqual(out["reports"][0]["group"], "tagonly")
+            self.assertEqual(out["reports"][0]["missing"], [])
+
+    def test_task_missing_from_scoreless_group_is_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            payload = _mixed_payload()
+            payload["results"]["t_b"] = {"alias": " - t_b"}
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            out = audit_path(p, group="tagonly")
+            self.assertFalse(out["passed"])
+            rep = out["reports"][0]
+            self.assertEqual(rep["status"], "incomplete")
+            self.assertEqual([m["task"] for m in rep["missing"]], ["t_b"])
+            self.assertEqual(rep["scored_tasks"], 1)
+            self.assertEqual(rep["declared_tasks"], 2)
+
+    def test_newer_lm_eval_shape_with_name_key_only(self) -> None:
+        """Later lm-eval writes `{"alias": ..., "name": ...}` for a group with no score."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            payload = _mixed_payload()
+            payload["results"]["tagonly"] = {"alias": "tagonly", "name": "tagonly"}
+            payload["results"]["s_b"] = {"acc,none": 0.5, "alias": " - s_b"}
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            out = audit_path(p)
+            self.assertTrue(out["passed"])
+            self.assertEqual(out["summary"]["ok"], 2)
+
+    def test_parent_with_score_over_child_group_without_one(self) -> None:
+        """lm-eval averages a parent over every leaf task, including those of a scoreless child group."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            payload = {
+                "model_name": "demo/nested-mixed",
+                "group_subtasks": {"parent": ["child", "p_a"], "child": ["c_a", "c_b"]},
+                "groups": {"parent": {"acc,none": 0.5}},
+                "results": {
+                    "parent": {"acc,none": 0.5, "alias": "parent"},
+                    "child": {"alias": " - child", " ": " "},
+                    "p_a": {"acc,none": 0.5},
+                    "c_a": {"acc,none": 0.25},
+                    "c_b": {"acc,none": 0.75},
+                },
+                "configs": {k: {"task": k} for k in ("p_a", "c_a", "c_b")},
+                "n-samples": {k: {"original": 100, "effective": 100} for k in ("p_a", "c_a", "c_b")},
+            }
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            out = audit_path(p, group="parent")
+            self.assertTrue(out["passed"], out["reports"][0])
+            self.assertEqual(out["reports"][0]["missing_child_groups"], [])
+
+            # A leaf of the scoreless child that lost its score still fails the parent.
+            payload["results"]["c_b"] = {"alias": " - c_b"}
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            broken = audit_path(p, group="parent")
+            self.assertFalse(broken["passed"])
+            self.assertEqual([m["task"] for m in broken["reports"][0]["missing"]], ["c_b"])
+
+    def test_group_with_only_stderr_keys_is_still_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            payload = _mixed_payload()
+            payload["results"]["tagonly"] = {"alias": "tagonly", "acc_stderr,none": 0.01}
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "no numeric metrics found on group 'tagonly'"):
+                audit_path(p)
+
+
 if __name__ == "__main__":
     unittest.main()

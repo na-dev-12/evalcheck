@@ -222,6 +222,22 @@ def _resolve_leaf_tasks(
     return leaves, is_nested, max_depth, dup_leaves
 
 
+def _group_has_no_aggregate(slot: Any, groups_slot: Any = None) -> bool:
+    """True when a group's `results` entry carries no metric keys at all.
+
+    lm-eval writes such an entry for a group defined without `aggregate_metric_list`:
+    `{"alias": ..., " ": " "}` at `fa9330f9` (`evaluator_utils.py`) and
+    `{"alias": ..., "name": ...}` at `65a25f43` (`api/group.py`), and leaves the group out
+    of `groups`. There is no group score to recompute, so only the member tasks can be checked.
+    A group that still has metrics under `groups` is not treated this way.
+    """
+    if not isinstance(slot, dict) or any("," in k for k in slot):
+        return False
+    if isinstance(groups_slot, dict) and any("," in k for k in groups_slot):
+        return False
+    return True
+
+
 def _limited_task_entry(task: str, config_key: str | None, ns_entry: Any, eff: int | None) -> dict[str, Any] | None:
     """Describe a task scored on fewer rows than it has (`n-samples.effective < n-samples.original`).
 
@@ -1013,6 +1029,49 @@ def audit_lm_eval_file(
         group_slot = results[grp]
         _need(isinstance(group_slot, dict), f"group {grp!r} results entry is not an object")
 
+        if _group_has_no_aggregate(group_slot, groups_map.get(grp)):
+            leaf_cfg_keys: set[str] = set()
+            for lt in leaf_members:
+                cfgs = task_to_config_keys.get(lt, [])
+                leaf_cfg_keys.update(cfgs if cfgs else [lt])
+            owned = set(leaf_members) | leaf_cfg_keys
+            extra_expected: list[str] = []
+            na_roster: list[str] | None = None
+            if roster_keys_set is not None:
+                na_roster = sorted(roster_keys_set & leaf_cfg_keys)
+            # With no --group and no standalone tasks in the file, nothing else reports expected
+            # tasks or sample files that belong to no group, so they are reported here.
+            if group is not None:
+                extra_expected = list(expected_tasks_list or [])
+            elif not has_standalone_slice:
+                extra_expected = [et for et in (expected_tasks_list or []) if et not in audited_leaf_tasks]
+                if roster_keys_set is not None:
+                    na_roster = sorted(set(na_roster or []) | (roster_keys_set - audited_leaf_cfg_keys))
+            na_report = _audit_lm_eval_standalone(
+                path,
+                obj,
+                {k: v for k, v in results.items() if k in owned and k not in group_keys},
+                {},
+                {},
+                {k: v for k, v in configs.items() if k in leaf_cfg_keys},
+                {k: v for k, v in n_samples.items() if k in owned},
+                {k: v for k, v in task_hashes.items() if k in owned},
+                metric=metric,
+                check_samples=check_samples,
+                samples_dir=samples_dir,
+                expected_tasks_list=sorted(set(leaf_members) | set(extra_expected)),
+                check_sample_roster=False,
+                sample_roster_keys=na_roster,
+                _allow_empty_sample_roster=True,
+                _force_require_task_hashes=bool(task_hashes),
+            )[0]
+            na_report["group"] = grp
+            na_report["group_aggregate"] = "none"
+            na_report["nested"] = is_nested
+            na_report["nesting_depth"] = nesting_depth
+            reports.append(na_report)
+            continue
+
         if metric is not None:
             metrics_to_check = [metric]
         else:
@@ -1078,6 +1137,9 @@ def audit_lm_eval_file(
                     if c_slot is None:
                         reason = "present_in_groups_but_absent_from_results" if dg in groups_map else "absent_from_results"
                         missing_child_groups.append({"group": dg, "reason": reason})
+                        continue
+                    if _group_has_no_aggregate(c_slot, groups_map.get(dg)):
+                        # The child publishes no score of its own; its tasks are checked through this group.
                         continue
                     if not isinstance(c_slot, dict) or met not in c_slot or not _is_finite_number(c_slot[met]):
                         missing_child_groups.append({"group": dg, "reason": "missing_or_non_finite_child_group"})
