@@ -1,4 +1,4 @@
-"""evalcheck: Zero-dependency CI preflight gate for LLM evaluation artifacts."""
+"""evalcheck: reads the files an LLM evaluation run writes and fails the job when a score does not cover what it says it covers."""
 __version__ = "0.7.0"
 
 from evalcheck.compare import compare_rollouts, compare_rollouts_files

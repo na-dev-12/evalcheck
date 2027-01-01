@@ -1,5 +1,5 @@
 name: "evalcheck"
-description: "Zero-dependency CI preflight gate for LLM evaluation artifacts"
+description: "Fail a CI job when an LLM evaluation result file does not cover what it says it covers"
 branding:
   icon: "shield"
   color: "blue"
