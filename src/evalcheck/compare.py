@@ -4,7 +4,7 @@ Compares a baseline JSONL run (`run_a`) against a candidate JSONL run (`run_b`) 
 fail-closed coverage integrity checks, exact paired significance testing (pure stdlib,
 overflow-safe for arbitrarily large `n`), error-transition / consistency-mirage
 decomposition (`wrong_a_to_wrong_b`), truncation and extraction shift diagnostics,
-and optional Liang-Zeger cluster-robust SEs across grouped benchmarks.
+and optional Liang-Zeger clustered SEs across grouped benchmarks.
 """
 from __future__ import annotations
 
@@ -419,7 +419,7 @@ def _ratio_cluster_stats(
     cluster_deltas: list[Fraction],
     cluster_weights: list[Fraction],
 ) -> dict[str, Any]:
-    """Exact-residual Liang-Zeger / Cochran CR1 cluster-robust inference for ratio estimator.
+    """Exact-residual Liang-Zeger / Cochran CR1 clustered inference for ratio estimator.
 
     Delta = (sum_g D_g) / (sum_g W_g), residual u_g = D_g - Delta * W_g.
     SE_CR1 = (1 / W_total) * sqrt((G / (G - 1)) * sum_g u_g^2), df = G - 1.
@@ -962,7 +962,7 @@ def compare_rollouts(
                     "zero_variance": bool(pl.get("zero_variance", False)),
                 }
 
-            # Optional Liang-Zeger cluster-robust SE across --group-field
+            # Optional Liang-Zeger clustered SE across --group-field
             if group_field is not None:
                 g_deltas: dict[str, Fraction] = defaultdict(Fraction)
                 g_weights: dict[str, Fraction] = defaultdict(Fraction)

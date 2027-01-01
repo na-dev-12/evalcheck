@@ -294,7 +294,7 @@ def run_multiblimp_audit(
     if html_out is not None:
         write_html_report(html_out, render_omissions_html(omissions_envelope))
 
-    receipt: dict[str, Any] = {
+    audit_report: dict[str, Any] = {
         "dataset": DATASET_ID,
         "pinned_sha": PINNED_SHA,
         "live_sha": live_sha,
@@ -324,13 +324,13 @@ def run_multiblimp_audit(
     planted_ok = True
     if planted_checks is not None:
         planted_ok = bool(planted_checks.get("all_planted_errors_caught", False))
-        receipt["planted_error_verification"] = planted_checks
-    receipt["passed"] = passed and planted_ok
+        audit_report["planted_error_verification"] = planted_checks
+    audit_report["passed"] = passed and planted_ok
 
     if out_json is not None:
-        _atomic_write_json(out_json, receipt)
+        _atomic_write_json(out_json, audit_report)
 
-    return receipt
+    return audit_report
 
 
 def main() -> int:
@@ -347,7 +347,7 @@ def main() -> int:
     args = ap.parse_args()
 
     try:
-        receipt = run_multiblimp_audit(
+        audit_report = run_multiblimp_audit(
             allow_unpinned=args.allow_unpinned,
             verify_planted_errors=args.verify_planted_errors,
             html_out=args.html_out,
@@ -358,15 +358,15 @@ def main() -> int:
         return 2
 
     if args.json:
-        print(json.dumps(receipt, indent=2, ensure_ascii=True, allow_nan=False))
+        print(json.dumps(audit_report, indent=2, ensure_ascii=True, allow_nan=False))
     else:
-        agg = receipt["aggregate_totals"]
-        tc = receipt["tree_counts"]
+        agg = audit_report["aggregate_totals"]
+        tc = audit_report["tree_counts"]
         print(
-            f"MultiBLiMP Standalone Audit: {receipt['dataset']} @ {receipt['live_sha'][:12]}\n"
+            f"MultiBLiMP Standalone Audit: {audit_report['dataset']} @ {audit_report['live_sha'][:12]}\n"
             f"  repo_files={tc['total_files']:,}  selected_reports={agg['reports_audited']}/{tc['total_results_files']} "
             f"(single-task Goldfish runs skipped: {tc['single_task_reports_skipped']})\n"
-            f"  passed={receipt['passed']}  ok={agg['reports_ok']}  incomplete={agg['reports_incomplete']}  "
+            f"  passed={audit_report['passed']}  ok={agg['reports_ok']}  incomplete={agg['reports_incomplete']}  "
             f"mismatch={agg['reports_mismatch']}  renamed_keys={agg['reports_renamed_keys']}\n"
             f"  tasks={agg['total_scored_tasks']:,}/{agg['total_declared_tasks']:,}  "
             f"rows={agg['total_scored_rows']:,}/{agg['total_declared_rows']:,}  "
@@ -375,8 +375,8 @@ def main() -> int:
             f"integer_count_mismatches={agg['total_integer_count_mismatches']}  "
             f"max_integer_count_error={agg['max_integer_count_error']:.3e}"
         )
-        if "planted_error_verification" in receipt:
-            pv = receipt["planted_error_verification"]
+        if "planted_error_verification" in audit_report:
+            pv = audit_report["planted_error_verification"]
             td = pv["planted_task_drop"]
             ic = pv["planted_integer_count_corruption"]
             delta_tag = "-1e-5" if float(ic.get("delta", 1e-5)) < 0 else "+1e-5"
@@ -387,12 +387,12 @@ def main() -> int:
                 f"score_{delta_tag} -> status={ic['status']} {err_str}"
             )
     planted_ok = True
-    if "planted_error_verification" in receipt:
-        pv = receipt["planted_error_verification"]
+    if "planted_error_verification" in audit_report:
+        pv = audit_report["planted_error_verification"]
         planted_ok = bool(pv.get("all_planted_errors_caught", False))
         if not planted_ok:
             print("audit_multiblimp: negative control check failed (planted error unexpectedly passed)", file=sys.stderr)
-    return 0 if (receipt["passed"] and planted_ok) else 1
+    return 0 if (audit_report["passed"] and planted_ok) else 1
 
 
 if __name__ == "__main__":

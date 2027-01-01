@@ -1064,7 +1064,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Pairing mode: auto (exact sample pairs when available), exact ((prompt_id, sample_id)), or prompt (per-prompt pass rate)",
     )
-    p_cmp.add_argument("--group-field", help="Optional metadata field for Liang-Zeger cluster-robust SE across groups")
+    p_cmp.add_argument("--group-field", help="Optional metadata field for Liang-Zeger clustered SE across groups")
     p_cmp.add_argument("--top-n", type=int, default=5, help="Max worst per-prompt regressions to report (default: 5)")
     p_cmp.add_argument(
         "--html-all-prompts",

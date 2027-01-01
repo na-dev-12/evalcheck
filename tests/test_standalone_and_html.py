@@ -1,4 +1,4 @@
-"""Comprehensive tests for standalone/grouped lm-eval auditing, interactive HTML reports, and v0.7.0 features."""
+"""Tests for standalone/grouped lm-eval auditing, interactive HTML reports, and v0.7.0 features."""
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
@@ -1377,7 +1377,7 @@ class TestStandaloneHybridAndHtmlRegressions(unittest.TestCase):
         self.assertAlmostEqual(mod._parse_retry_after(None, 5.0), 5.0)
 
         # If a planted negative control unexpectedly passes, main() returns exit 1
-        fake_receipt = {
+        fake_report = {
             "dataset": mod.DATASET_ID,
             "live_sha": mod.PINNED_SHA,
             "passed": True,
@@ -1407,7 +1407,7 @@ class TestStandaloneHybridAndHtmlRegressions(unittest.TestCase):
         orig_run = mod.run_multiblimp_audit
         orig_argv = sys.argv
         try:
-            mod.run_multiblimp_audit = lambda **kwargs: fake_receipt  # type: ignore[assignment]
+            mod.run_multiblimp_audit = lambda **kwargs: fake_report  # type: ignore[assignment]
             sys.argv = ["audit_multiblimp.py", "--verify-planted-errors", "--json"]
             buf_out, buf_err = io.StringIO(), io.StringIO()
             with redirect_stdout(buf_out), redirect_stderr(buf_err):
@@ -2362,7 +2362,7 @@ class TestStandaloneHybridAndHtmlRegressions(unittest.TestCase):
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        fake_receipt = {
+        fake_report = {
             "dataset": mod.DATASET_ID,
             "live_sha": mod.PINNED_SHA,
             "passed": False,
@@ -2392,7 +2392,7 @@ class TestStandaloneHybridAndHtmlRegressions(unittest.TestCase):
         orig_run = mod.run_multiblimp_audit
         orig_argv = sys.argv
         try:
-            mod.run_multiblimp_audit = lambda **kwargs: fake_receipt  # type: ignore[assignment]
+            mod.run_multiblimp_audit = lambda **kwargs: fake_report  # type: ignore[assignment]
             sys.argv = ["audit_multiblimp.py", "--verify-planted-errors"]
             buf_out, buf_err = io.StringIO(), io.StringIO()
             with redirect_stdout(buf_out), redirect_stderr(buf_err):

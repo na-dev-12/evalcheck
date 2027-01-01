@@ -1,4 +1,4 @@
-"""Comprehensive tests for `evalcheck compare` (exact math, pairing, clustering, transitions, CI gates)."""
+"""Tests for `evalcheck compare` (exact math, pairing, clustering, transitions, CI gates)."""
 from __future__ import annotations
 
 from fractions import Fraction
