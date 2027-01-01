@@ -62,7 +62,7 @@ Commands and full output for all three are in [docs/public-archives.md](docs/pub
 
 ## What it does not check
 
-evalcheck only reads files. A pass means the files agree with themselves, and says nothing about whether the benchmark measures what you care about. To run evaluations, use lm-evaluation-harness, OLMES or LightEval.
+evalcheck only reads files, so it cannot see a task that never reached the file unless you give it your own list with `--expected-tasks` (lm-evaluation-harness results only). A pass means the files agree with themselves, and says nothing about whether the benchmark measures what you care about. To run evaluations, use lm-evaluation-harness, OLMES or LightEval.
 
 ## Credits
 
