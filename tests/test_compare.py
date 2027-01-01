@@ -589,6 +589,45 @@ class TestCompareHonestVerdicts(unittest.TestCase):
             self.assertEqual(strict.returncode, 1)
             self.assertNotIn("warning:", strict.stdout)
 
+    def test_no_interval_when_every_group_moves_by_the_same_amount(self) -> None:
+        """Two groups with net delta 0 each: zero spread must not be printed as a [0, 0] interval."""
+        rep = compare_rollouts_files(
+            FIXTURES_DIR / "rollouts_compare_a.jsonl",
+            FIXTURES_DIR / "rollouts_compare_b.jsonl",
+            group_field="subject",
+        )
+        sig = rep["significance"]
+        self.assertEqual(sig["method"], "group_clustered_t")
+        self.assertEqual(sig["clustered"]["n_groups"], 2)
+        self.assertEqual(sig["se"], 0.0)
+        self.assertIsNone(sig["ci_95_low"])
+        self.assertIsNone(sig["ci_95_high"])
+        self.assertEqual(sig["zero_variance"], {"units": 2, "unit": "group"})
+        self.assertTrue(sig["clustered"]["zero_variance"])
+        self.assertIsNone(sig["clustered"]["design_effect"])
+        json.dumps(rep, allow_nan=False)
+
+        res = _run_cli(
+            "compare",
+            str(FIXTURES_DIR / "rollouts_compare_a.jsonl"),
+            str(FIXTURES_DIR / "rollouts_compare_b.jsonl"),
+            "--group-field",
+            "subject",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("[group_clustered_t: p=1, SE=0.00 pp, 95% CI=n/a]", res.stdout)
+        self.assertIn("note: all 2 groups moved by the same amount, so no interval is reported", res.stdout)
+        self.assertIn("design_effect=n/a", res.stdout)
+        self.assertNotIn("CI=[+0.00, +0.00]", res.stdout)
+
+        # With real spread between groups the interval and design effect are still reported.
+        a = [{"prompt_id": f"p{i}", "subject": f"s{i % 4}", "correct": 1} for i in range(40)]
+        b = [{"prompt_id": f"p{i}", "subject": f"s{i % 4}", "correct": 0 if (i % 4 == 0 and i < 20) else 1} for i in range(40)]
+        spread = compare_rollouts(_jsonl(a), _jsonl(b), group_field="subject")
+        self.assertNotIn("zero_variance", spread["significance"])
+        self.assertIsNotNone(spread["significance"]["ci_95_low"])
+        self.assertIsNotNone(spread["significance"]["clustered"]["design_effect"])
+
 
 if __name__ == "__main__":
     unittest.main()

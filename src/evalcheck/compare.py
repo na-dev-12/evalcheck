@@ -476,10 +476,12 @@ def _ratio_cluster_stats(
                 "t_stat": 0.0,
                 "df": df,
                 "p_value": 1.0,
-                "ci_95_low": 0.0,
-                "ci_95_high": 0.0,
+                # No spread between units means the interval cannot be estimated; [0, 0] would read as certainty.
+                "ci_95_low": None,
+                "ci_95_high": None,
                 "sign_test_p_value": sign_p,
                 "zero_variance_nonzero_delta": False,
+                "zero_variance": True,
             }
         return {
             "n_units": g_count,
@@ -493,6 +495,7 @@ def _ratio_cluster_stats(
             "ci_95_high": None,
             "sign_test_p_value": sign_p,
             "zero_variance_nonzero_delta": True,
+            "zero_variance": True,
         }
 
     # Overflow/underflow-safe norm via exact max-scaling before float conversion
@@ -952,6 +955,7 @@ def compare_rollouts(
                     "ci_95_high": pl["ci_95_high"],
                     "sign_test_p_value": pl["sign_test_p_value"],
                     "zero_variance_nonzero_delta": pl["zero_variance_nonzero_delta"],
+                    "zero_variance": bool(pl.get("zero_variance", False)),
                 }
 
             # Optional Liang-Zeger cluster-robust SE across --group-field
@@ -1021,7 +1025,12 @@ def compare_rollouts(
                     uncl_se = item_uncl["se"]
                 else:
                     uncl_se = None
-                se_ratio = (cl["se"] / uncl_se) if (cl["se"] is not None and uncl_se is not None and uncl_se > 0.0) else None
+                # A zero cluster SE is "not estimable", so it gets no design effect (0.00x would be nonsense).
+                se_ratio = (
+                    (cl["se"] / uncl_se)
+                    if (cl["se"] is not None and cl["se"] > 0.0 and uncl_se is not None and uncl_se > 0.0)
+                    else None
+                )
                 clustered_report = {
                     "group_field": group_field,
                     "n_groups": len(g_names),
@@ -1038,6 +1047,7 @@ def compare_rollouts(
                     "se_inflation_ratio": se_ratio,
                     "design_effect": (se_ratio * se_ratio) if se_ratio is not None else None,
                     "zero_variance_nonzero_delta": cl["zero_variance_nonzero_delta"],
+                    "zero_variance": bool(cl.get("zero_variance", False)),
                 }
 
         else:
@@ -1113,6 +1123,7 @@ def compare_rollouts(
                 "ci_95_high": pl["ci_95_high"],
                 "sign_test_p_value": pl["sign_test_p_value"],
                 "zero_variance_nonzero_delta": pl["zero_variance_nonzero_delta"],
+                "zero_variance": bool(pl.get("zero_variance", False)),
             }
 
             if group_field is not None:
@@ -1157,7 +1168,12 @@ def compare_rollouts(
                     [g_weights[g] for g in g_names],
                 )
                 uncl_se = prompt_level_report["paired_se"]
-                se_ratio = (cl["se"] / uncl_se) if (cl["se"] is not None and uncl_se is not None and uncl_se > 0.0) else None
+                # A zero cluster SE is "not estimable", so it gets no design effect (0.00x would be nonsense).
+                se_ratio = (
+                    (cl["se"] / uncl_se)
+                    if (cl["se"] is not None and cl["se"] > 0.0 and uncl_se is not None and uncl_se > 0.0)
+                    else None
+                )
                 clustered_report = {
                     "group_field": group_field,
                     "n_groups": len(g_names),
@@ -1174,6 +1190,7 @@ def compare_rollouts(
                     "se_inflation_ratio": se_ratio,
                     "design_effect": (se_ratio * se_ratio) if se_ratio is not None else None,
                     "zero_variance_nonzero_delta": cl["zero_variance_nonzero_delta"],
+                    "zero_variance": bool(cl.get("zero_variance", False)),
                 }
 
     # Select primary significance statistic (avoiding pseudoreplication)
@@ -1184,6 +1201,9 @@ def compare_rollouts(
     primary_ci_low: float | None = None
     primary_ci_high: float | None = None
     primary_zero_var_nonzero = False
+    primary_zero_var = False
+    primary_units: int | None = None
+    primary_unit_name = "prompt"
 
     if delta_frac_primary is not None:
         sig_estimand = "macro_prompt_rate" if pairing_mode == "prompt_rate" else "micro_accuracy"
@@ -1195,6 +1215,9 @@ def compare_rollouts(
         primary_ci_low = clustered_report["ci_95_low"]
         primary_ci_high = clustered_report["ci_95_high"]
         primary_zero_var_nonzero = bool(clustered_report["zero_variance_nonzero_delta"])
+        primary_zero_var = bool(clustered_report["zero_variance"])
+        primary_units = clustered_report["n_groups"]
+        primary_unit_name = "group"
     elif pairing_mode == "prompt_paired" and mcnemar_report is not None:
         sig_method = "mcnemar_exact"
         primary_p = mcnemar_report["p_value"]
@@ -1209,6 +1232,8 @@ def compare_rollouts(
             primary_ci_low = prompt_level_report["ci_95_low"]
             primary_ci_high = prompt_level_report["ci_95_high"]
             primary_zero_var_nonzero = bool(prompt_level_report["zero_variance_nonzero_delta"])
+            primary_zero_var = bool(prompt_level_report["zero_variance"])
+            primary_units = prompt_level_report["n_prompts"]
         else:
             sig_method = "mcnemar_exact"
             primary_p = mcnemar_report["p_value"]
@@ -1222,6 +1247,8 @@ def compare_rollouts(
         primary_ci_low = prompt_level_report["ci_95_low"]
         primary_ci_high = prompt_level_report["ci_95_high"]
         primary_zero_var_nonzero = bool(prompt_level_report["zero_variance_nonzero_delta"])
+        primary_zero_var = bool(prompt_level_report["zero_variance"])
+        primary_units = prompt_level_report["n_prompts"]
 
     if delta_frac_primary is None:
         direction = "unknown"
@@ -1246,6 +1273,9 @@ def compare_rollouts(
         "significant": significant,
         "direction": direction,
     }
+    if primary_zero_var:
+        # Every unit moved by the same amount: SE is 0.0 by arithmetic, and no interval is reported.
+        significance_report["zero_variance"] = {"units": primary_units, "unit": primary_unit_name}
     if mcnemar_report is not None:
         significance_report["mcnemar"] = mcnemar_report
     if prompt_level_report is not None:

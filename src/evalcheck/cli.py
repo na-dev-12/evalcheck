@@ -665,6 +665,13 @@ def _cmd_compare(args: argparse.Namespace) -> int:
                         f"  macro prompt pass-rate: A={acc['macro_prompt_run_a']*100:.2f}% -> "
                         f"B={acc['macro_prompt_run_b']*100:.2f}% (delta={acc['macro_prompt_delta']*100:+.2f} pp)"
                     )
+            zv = sig.get("zero_variance")
+            if zv:
+                unit_word = zv["unit"] if zv["units"] == 1 else f"{zv['unit']}s"
+                print(
+                    f"  note: all {zv['units']:,} {unit_word} moved by the same amount, so no interval is reported "
+                    "(SE=0.00 means no spread was seen, not that the result is certain)"
+                )
         else:
             print("  accuracy: n/a (unscored or 0 matched pairs)")
 
