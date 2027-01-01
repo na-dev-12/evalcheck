@@ -724,6 +724,8 @@ def _cmd_compare(args: argparse.Namespace) -> int:
                 )
         if report["gate_failures"]:
             print("  gate failures: " + "; ".join(report["gate_failures"]))
+        for warning in report.get("warnings", []):
+            print(f"  warning: {warning}")
     return 0 if report["passed"] else 1
 
 

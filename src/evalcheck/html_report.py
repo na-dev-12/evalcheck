@@ -957,6 +957,12 @@ def render_compare_html(report: dict[str, Any]) -> str:
     )
 
     parts.append(_gate_failures_box(gate_failures))
+    compare_warnings = [str(w) for w in (report.get("warnings") or [])]
+    if compare_warnings:
+        warn_items = "".join(f"<li>{_esc(w)}</li>" for w in compare_warnings)
+        parts.append(
+            f'<div class="alert alert-warn"><strong>Warnings ({len(compare_warnings)})</strong><ul>{warn_items}</ul></div>'
+        )
 
     # Consistency Mirage callout when headline accuracy barely moves yet error churn is non-trivial
     delta_pp = acc.get("delta_pp")

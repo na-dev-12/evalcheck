@@ -1368,6 +1368,21 @@ def compare_rollouts(
                     f"exact sign floor p={primary_p:.6g} >= alpha={alpha:g} (too few units to test at alpha={alpha:g}; pass --tolerance)"
                 )
 
+    # A significant drop that no gate looked at is still reported, so "passed" is not read as "no regression".
+    warnings: list[str] = []
+    if (
+        not fail_on_regression
+        and both_scored
+        and delta_frac_primary is not None
+        and delta_frac_primary < 0
+        and primary_p is not None
+        and primary_p < alpha
+    ):
+        warnings.append(
+            f"accuracy_drop_not_gated ({sig_method}): delta={float(delta_frac_primary):+.4f}, "
+            f"p={primary_p:.6g} < alpha={alpha:g}; pass --fail-on-regression to fail on it"
+        )
+
     if max_truncation_increase is not None:
         if len(matched_rows_a) == 0 or len(matched_rows_b) == 0:
             gate_failures.append("truncation_gate: no matched rows to evaluate")
@@ -1423,6 +1438,7 @@ def compare_rollouts(
         "mode": "paired_comparison",
         "passed": len(gate_failures) == 0,
         "gate_failures": gate_failures,
+        "warnings": warnings,
         "run_a": run_a_label,
         "run_b": run_b_label,
         "pairing_mode": pairing_mode,

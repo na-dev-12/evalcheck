@@ -547,5 +547,48 @@ class TestCompareGatesAndCLI(unittest.TestCase):
             self.assertEqual(r_grp.returncode, 2)
 
 
+class TestCompareHonestVerdicts(unittest.TestCase):
+    def test_significant_drop_without_a_regression_gate_is_warned_about(self) -> None:
+        # 200 prompts, 90% -> 60%: 60 regressions, 0 repairs, exact McNemar p = 2 * 0.5**60
+        a = [{"prompt_id": f"p{i}", "correct": 1 if i < 180 else 0} for i in range(200)]
+        b = [{"prompt_id": f"p{i}", "correct": 1 if i < 120 else 0} for i in range(200)]
+        rep = compare_rollouts(_jsonl(a), _jsonl(b))
+        self.assertTrue(rep["passed"])  # the default gate is coverage only
+        self.assertEqual(len(rep["warnings"]), 1)
+        self.assertIn("accuracy_drop_not_gated (mcnemar_exact): delta=-0.3000", rep["warnings"][0])
+        self.assertIn("--fail-on-regression", rep["warnings"][0])
+        self.assertAlmostEqual(rep["significance"]["p_value"], 2 * 0.5**60, delta=1e-30)
+
+        gated = compare_rollouts(_jsonl(a), _jsonl(b), fail_on_regression=True)
+        self.assertFalse(gated["passed"])
+        self.assertEqual(gated["warnings"], [])
+
+        # An improvement, or a drop that is not significant, is not warned about.
+        self.assertEqual(compare_rollouts(_jsonl(b), _jsonl(a))["warnings"], [])
+        small_a = [{"prompt_id": f"p{i}", "correct": 1 if i < 3 else 0} for i in range(10)]
+        small_b = [{"prompt_id": f"p{i}", "correct": 1 if i < 2 else 0} for i in range(10)]
+        self.assertEqual(compare_rollouts(_jsonl(small_a), _jsonl(small_b))["warnings"], [])
+
+    def test_cli_prints_the_warning_and_still_exits_0(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pa = Path(tmp) / "a.jsonl"
+            pb = Path(tmp) / "b.jsonl"
+            pa.write_text(
+                "".join(json.dumps({"prompt_id": f"p{i}", "correct": 1 if i < 180 else 0}) + "\n" for i in range(200)),
+                encoding="utf-8",
+            )
+            pb.write_text(
+                "".join(json.dumps({"prompt_id": f"p{i}", "correct": 1 if i < 120 else 0}) + "\n" for i in range(200)),
+                encoding="utf-8",
+            )
+            res = _run_cli("compare", str(pa), str(pb))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("passed=True", res.stdout)
+            self.assertIn("warning: accuracy_drop_not_gated (mcnemar_exact): delta=-0.3000", res.stdout)
+            strict = _run_cli("compare", str(pa), str(pb), "--fail-on-regression")
+            self.assertEqual(strict.returncode, 1)
+            self.assertNotIn("warning:", strict.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
