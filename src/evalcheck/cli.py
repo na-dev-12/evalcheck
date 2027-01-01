@@ -1114,8 +1114,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo = sub.add_parser("demo", help="Run the omissions check on a small bundled example. Needs no files.", allow_abbrev=False)
     p_demo.set_defaults(func=_cmd_demo)
 
-    for cmd_name in ("check", "audit"):
-        p_chk = sub.add_parser(cmd_name, help="Unified CI preflight gate (omissions + stability + optional rollouts).", allow_abbrev=False)
+    for cmd_name, cmd_help in (
+        ("check", "Unified CI preflight gate (omissions + stability + optional rollouts)."),
+        ("audit", "Same as check."),
+    ):
+        p_chk = sub.add_parser(cmd_name, help=cmd_help, allow_abbrev=False)
         p_chk.add_argument("target", help="Result file or directory")
         p_chk.add_argument("--group", help="Group name")
         p_chk.add_argument("--metric", help="Metric key")

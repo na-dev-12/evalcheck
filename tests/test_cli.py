@@ -272,6 +272,11 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(clean.returncode, 0)
         self.assertNotIn("the published score is the average of", clean.stdout)
 
+    def test_audit_is_listed_as_the_same_command_as_check(self) -> None:
+        res = _run_cli("--help")
+        self.assertEqual(res.returncode, 0)
+        self.assertRegex(res.stdout, r"audit\s+Same as check\.")
+
 
 if __name__ == "__main__":
     unittest.main()
