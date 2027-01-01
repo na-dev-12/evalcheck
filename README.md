@@ -76,7 +76,7 @@ cd evalcheck
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-That runs 162 tests. What they cover is in [docs/tests.md](docs/tests.md).
+That runs 163 tests. What they cover is in [docs/tests.md](docs/tests.md).
 
 ## License
 

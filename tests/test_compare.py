@@ -628,6 +628,47 @@ class TestCompareHonestVerdicts(unittest.TestCase):
         self.assertIsNotNone(spread["significance"]["ci_95_low"])
         self.assertIsNotNone(spread["significance"]["clustered"]["design_effect"])
 
+    def test_no_interval_when_every_prompt_moves_by_the_same_amount(self) -> None:
+        """Two identical runs on the exact McNemar path: no prompt changed, so [0, 0] must not be printed."""
+        a = [{"prompt_id": f"p{i}", "correct": i % 2} for i in range(10)]
+        rep = compare_rollouts(_jsonl(a), _jsonl(a))
+        sig = rep["significance"]
+        self.assertEqual(sig["method"], "mcnemar_exact")
+        self.assertEqual(sig["se"], 0.0)
+        self.assertEqual(sig["p_value"], 1.0)
+        self.assertIsNone(sig["ci_95_low"])
+        self.assertIsNone(sig["ci_95_high"])
+        self.assertEqual(sig["zero_variance"], {"units": 10, "unit": "prompt"})
+        self.assertIsNone(sig["mcnemar"]["ci_95_low"])
+        self.assertIsNone(sig["mcnemar"]["ci_95_high"])
+        json.dumps(rep, allow_nan=False)
+
+        # Every prompt repaired: the exact p-value stays, and there is still no spread to build an interval from.
+        all_wrong = [{"prompt_id": f"p{i}", "correct": 0} for i in range(10)]
+        all_right = [{"prompt_id": f"p{i}", "correct": 1} for i in range(10)]
+        up = compare_rollouts(_jsonl(all_wrong), _jsonl(all_right))["significance"]
+        self.assertEqual(up["se"], 0.0)
+        self.assertAlmostEqual(up["p_value"], 2 * 0.5**10, places=15)
+        self.assertIsNone(up["ci_95_low"])
+        self.assertEqual(up["zero_variance"], {"units": 10, "unit": "prompt"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pa = Path(tmp) / "a.jsonl"
+            pa.write_text("".join(json.dumps(r) + "\n" for r in a), encoding="utf-8")
+            res = _run_cli("compare", str(pa), str(pa))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("[mcnemar_exact: p=1, SE=0.00 pp, 95% CI=n/a]", res.stdout)
+            self.assertIn("note: all 10 prompts moved by the same amount, so no interval is reported", res.stdout)
+            self.assertNotIn("CI=[+0.00, +0.00]", res.stdout)
+
+        # One prompt that changes gives real spread, and the interval is reported again.
+        b = [dict(r) for r in a]
+        b[0]["correct"] = 1
+        one_changed = compare_rollouts(_jsonl(a), _jsonl(b))["significance"]
+        self.assertNotIn("zero_variance", one_changed)
+        self.assertIsNotNone(one_changed["ci_95_low"])
+        self.assertIsNotNone(one_changed["mcnemar"]["ci_95_high"])
+
 
 if __name__ == "__main__":
     unittest.main()

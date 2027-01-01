@@ -872,6 +872,9 @@ def compare_rollouts(
                 mc_se = paired_wald_se_binary(n_matched_pairs, repairs, regressions)
                 mc_delta = float(delta_frac_primary)
                 mc_half = _Z_CRIT_95 * mc_se
+                # The Wald SE is 0 only when no pair changed, or every pair changed in the same direction.
+                # That is no spread between pairs, and an interval of zero width would read as certainty.
+                mc_zero_var = mc_se == 0.0
                 mcnemar_report = {
                     "n_matched": n_matched_pairs,
                     "repairs_b": repairs,
@@ -880,8 +883,9 @@ def compare_rollouts(
                     "delta": mc_delta,
                     "p_value": mc_p,
                     "paired_wald_se": mc_se,
-                    "ci_95_low": max(-1.0, mc_delta - mc_half),
-                    "ci_95_high": min(1.0, mc_delta + mc_half),
+                    "ci_95_low": None if mc_zero_var else max(-1.0, mc_delta - mc_half),
+                    "ci_95_high": None if mc_zero_var else min(1.0, mc_delta + mc_half),
+                    "zero_variance": mc_zero_var,
                 }
 
             # Per-prompt summaries and prompt-level ratio/paired inference
@@ -1224,6 +1228,8 @@ def compare_rollouts(
         primary_se = mcnemar_report["paired_wald_se"]
         primary_ci_low = mcnemar_report["ci_95_low"]
         primary_ci_high = mcnemar_report["ci_95_high"]
+        primary_zero_var = bool(mcnemar_report["zero_variance"])
+        primary_units = mcnemar_report["n_matched"]
     elif pairing_mode == "rollout_exact" and mcnemar_report is not None:
         if prompt_level_report is not None and n_matched_prompts >= 2:
             sig_method = "prompt_clustered_t"
@@ -1240,6 +1246,9 @@ def compare_rollouts(
             primary_se = mcnemar_report["paired_wald_se"]
             primary_ci_low = mcnemar_report["ci_95_low"]
             primary_ci_high = mcnemar_report["ci_95_high"]
+            primary_zero_var = bool(mcnemar_report["zero_variance"])
+            primary_units = mcnemar_report["n_matched"]
+            primary_unit_name = "pair"
     elif prompt_level_report is not None:
         sig_method = "paired_prompt_t"
         primary_p = prompt_level_report["p_value"]
