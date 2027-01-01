@@ -68,6 +68,9 @@ jobs:
 
           run(["evalcheck", "--version"], 0)
 
+          # 0. The demo needs no files and must work from the installed package
+          assert "2/3 leaf tasks" in run(["evalcheck", "demo"], 0)
+
           # 1. Omissions catches alias-only -1 shadowed task (exit 1) and passes clean fixture (exit 0)
           out_om_clean = json.loads(run(["evalcheck", "omissions", "examples/fixtures/lm_eval_clean", "--group", "demo_suite", "--json"], 0))
           assert out_om_clean["passed"] and out_om_clean["summary"]["ok"] == 1

@@ -38,4 +38,4 @@ evalcheck = "evalcheck.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-evalcheck = ["py.typed"]
+evalcheck = ["py.typed", "demo_data/*/*.json"]

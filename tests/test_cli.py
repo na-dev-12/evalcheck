@@ -12,19 +12,23 @@ import unittest
 SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 
 
-def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+def _run_cli(*args: str, cwd: str | None = None) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     # Respect an installed package if importable; only inject src/ for checkout runs
     try:
         import evalcheck  # noqa: F401
     except ImportError:
         env["PYTHONPATH"] = SRC_DIR + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    if cwd is not None and env.get("PYTHONPATH"):
+        # A relative PYTHONPATH (`PYTHONPATH=src`) must still resolve from another folder.
+        env["PYTHONPATH"] = os.pathsep.join(os.path.abspath(part) for part in env["PYTHONPATH"].split(os.pathsep))
     return subprocess.run(
         [sys.executable, "-m", "evalcheck.cli", *args],
         capture_output=True,
         text=True,
         env=env,
         check=False,
+        cwd=cwd,
     )
 
 
@@ -233,6 +237,30 @@ class TestCLI(unittest.TestCase):
             chk = _run_cli("check", str(results), "--rollouts", str(bad))
             self.assertEqual(chk.returncode, 2)
             self.assertEqual(chk.stderr.strip(), want)
+
+    def test_demo_needs_no_files_and_runs_from_an_empty_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res = _run_cli("demo", cwd=tmp)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stderr, "")
+            self.assertIn("A made-up lm-eval result file: 3 tasks, 1 of them with a label and no score.", res.stdout)
+            self.assertIn("evalcheck omissions [lm-eval]  target=bundled example", res.stdout)
+            self.assertIn(
+                "[INCOMPLETE] demo/example-7b | demo_suite | acc_bytes,none | 2/3 leaf tasks (200/300 rows) | published=0.650000",
+                res.stdout,
+            )
+            self.assertIn("missing: mrl_slk_latn (alias_only, config=mrl_slk_latn-1, rows=100)", res.stdout)
+            self.assertIn("On your own results: evalcheck omissions path/to/results", res.stdout)
+            self.assertNotIn(tmp, res.stdout)
+
+    def test_demo_file_is_the_same_as_the_example_fixture(self) -> None:
+        import evalcheck
+
+        name = "results_2026-01-01T00-00-00.json"
+        bundled = Path(evalcheck.__file__).resolve().parent / "demo_data" / "lm_eval_omission" / name
+        fixture = Path(SRC_DIR).parent / "examples" / "fixtures" / "lm_eval_omission" / name
+        self.assertTrue(bundled.is_file(), f"demo file missing from the package: {bundled}")
+        self.assertEqual(bundled.read_bytes(), fixture.read_bytes())
 
 
 if __name__ == "__main__":

@@ -75,6 +75,165 @@ def _print_limited_tasks(item: dict[str, Any], max_lines: int = 5) -> None:
         print(f"      limited: ... and {len(limited) - max_lines:,} more tasks")
 
 
+def _print_omissions_text(report: dict[str, Any], *, verbose: bool = False, limit: int = 10) -> None:
+    """Print the plain-text omissions report."""
+    s = report["summary"]
+    print(
+        f"evalcheck omissions [{report['format']}]  target={report['target']}\n"
+        f"  checks={report['total_checks']}  ok={s['ok']}  "
+        f"incomplete={s['incomplete']}  mismatch={s['mismatch']}  renamed_keys={s['renamed_keys']}"
+    )
+    lim_line = _limited_summary_line(report)
+    if lim_line:
+        print(lim_line)
+    display_items = [item for item in report["reports"] if verbose or item["status"] != "ok"]
+    shown = 0
+    for item in display_items:
+        shown += 1
+        if shown > limit and not verbose:
+            remaining = len(display_items) - limit
+            print(f"  ... ({remaining} more non-ok checks; pass --verbose or --json for full output)")
+            break
+        if item["format"] == "lm-eval" and item.get("mode") == "standalone":
+            mets_list = item.get("metrics_checked") or ([item["metric"]] if item.get("metric") else [])
+            mets_str = ",".join(mets_list) if mets_list else "n/a"
+            bin_suffix = (
+                f" | binary_int_checked={item['binary_metrics_checked']:,}"
+                if item.get("binary_metrics_checked")
+                else ""
+            )
+            # A group with no score of its own is checked task by task, under its own name.
+            scope = "standalone"
+            if item.get("group") and item.get("group_aggregate") == "none":
+                scope = f"{item['group']} (no group score)"
+            elif item.get("group") and item.get("group_aggregate") == "missing":
+                scope = f"{item['group']} (group score missing)"
+            print(
+                f"  [{item['status'].upper()}] {item['model']} | {scope} | {mets_str} | "
+                f"{item['scored_tasks']}/{item['declared_tasks']} tasks "
+                f"({item['scored_rows']:,}/{item['declared_rows']:,} rows){bin_suffix}"
+            )
+            for miss in item["missing"]:
+                extra_parts = []
+                if "logged_correct" in miss:
+                    extra_parts.append(f"logged_correct={miss['logged_correct']}")
+                if "orphaned_suffixed_result_key" in miss:
+                    extra_parts.append(f"orphaned_result_key={miss['orphaned_suffixed_result_key']}")
+                extra = (" " + " ".join(extra_parts)) if extra_parts else ""
+                print(
+                    f"      missing: {miss['task']} ({miss['reason']}, config={miss['config_key']}, "
+                    f"rows={miss['effective_rows']}{extra})"
+                )
+            for im in item.get("integer_count_mismatches", []):
+                print(
+                    f"      integer-count mismatch: {im['task']} [{im['metric']}] "
+                    f"val={im['value']:.8f} != {im['nearest_count']}/{im['effective_rows']} "
+                    f"(err={im['abs_error']:.3e})"
+                )
+            for rc in item.get("renamed_configs", []):
+                print(f"      renamed config: {rc['task']} -> {rc['config_key']}")
+            _print_limited_tasks(item)
+            if "samples_verified" in item:
+                sv = item["samples_verified"]
+                print(
+                    f"      samples ({sv['verification_scope']}): "
+                    f"tasks={sv['tasks_verified']:,} rows={sv['total_rows']:,}"
+                )
+        elif item["format"] == "lm-eval":
+            nested_tag = f" [nested d={item['nesting_depth']}]" if item.get("nested") else ""
+            pub_str = f"{item['published']:.6f}" if item["published"] is not None else "non-finite"
+            print(
+                f"  [{item['status'].upper()}] {item['model']} | {item['group']}{nested_tag} | {item['metric']} | "
+                f"{item['scored_tasks']}/{item['declared_tasks']} leaf tasks "
+                f"({item['scored_rows']:,}/{item['declared_rows']:,} rows) | "
+                f"published={pub_str}"
+            )
+            for miss in item["missing"]:
+                extra_parts = []
+                if "logged_correct" in miss:
+                    extra_parts.append(f"logged_correct={miss['logged_correct']}")
+                if "orphaned_suffixed_result_key" in miss:
+                    extra_parts.append(f"orphaned_result_key={miss['orphaned_suffixed_result_key']}")
+                extra = (" " + " ".join(extra_parts)) if extra_parts else ""
+                print(
+                    f"      missing: {miss['task']} ({miss['reason']}, config={miss['config_key']}, "
+                    f"rows={miss['effective_rows']}{extra})"
+                )
+            for cg in item.get("missing_child_groups", []):
+                print(f"      missing child group: {cg['group']} ({cg['reason']})")
+            for icg in item.get("invalid_child_groups", []):
+                print(f"      child group mismatch: {icg['group']} (published={icg['published']:.6f})")
+            for im in item.get("integer_count_mismatches", []):
+                print(
+                    f"      integer-count mismatch: {im['task']} [{im['metric']}] "
+                    f"val={im['value']:.8f} != {im['nearest_count']}/{im['effective_rows']} "
+                    f"(err={im['abs_error']:.3e})"
+                )
+            for rc in item.get("renamed_configs", []):
+                print(f"      renamed config: {rc['task']} -> {rc['config_key']}")
+            _print_limited_tasks(item)
+            if "samples_verified" in item:
+                sv = item["samples_verified"]
+                if sv["matched_repaired_mean"] is not None and sv["delta_pp"] is not None:
+                    print(
+                        f"      samples ({sv['verification_scope']}): {sv['total_correct']:,}/{sv['total_rows']:,} "
+                        f"repaired[{sv['matched_rule']}]={sv['matched_repaired_mean']:.6f} ({sv['delta_pp']:+.4f} pp)"
+                    )
+                else:
+                    dr = f"{sv['delta_row_pp']:+.4f} pp" if sv["delta_row_pp"] is not None else "n/a"
+                    dt = f"{sv['delta_equal_task_pp']:+.4f} pp" if sv["delta_equal_task_pp"] is not None else "n/a"
+                    print(
+                        f"      samples ({sv['verification_scope']}): {sv['total_correct']:,}/{sv['total_rows']:,} "
+                        f"repaired_row={sv['repaired_row_mean']:.6f} ({dr})  "
+                        f"repaired_task={sv['repaired_equal_task_mean']:.6f} ({dt})"
+                    )
+        elif item["format"] == "olmes":
+            print(
+                f"  [{item['status'].upper()}] {item['file']} "
+                f"(scored={item['scored_tasks']}/{item['declared_tasks']}, "
+                f"predictions_checked={item.get('predictions_verified_tasks', 0)}/{item['declared_tasks']})"
+            )
+            for mp in item.get("missing_primary", []):
+                print(f"      missing primary_score: {mp['task']} ({mp['reason']})")
+            for nf in item.get("non_finite_metrics", []):
+                print(f"      non-finite metric: {nf['task']}.{nf['metric']}={nf['value']}")
+            for im in item.get("instance_mismatches", []):
+                print(
+                    f"      instance drift: {im['task']} declared={im.get('declared_instances')} "
+                    f"predictions={im.get('prediction_rows')} {im.get('reason', '')}".rstrip()
+                )
+            if item.get("missing_from_consolidated"):
+                print(f"      omitted from metrics-all.jsonl: {', '.join(item['missing_from_consolidated'])}")
+            if item.get("missing_from_summary"):
+                print(f"      omitted from metrics.json: {', '.join(item['missing_from_summary'])}")
+            if item.get("duplicate_summary_tasks"):
+                print(f"      repeated in metrics.json: {', '.join(item['duplicate_summary_tasks'])}")
+            if item.get("consolidated_score_mismatches"):
+                for cm in item["consolidated_score_mismatches"]:
+                    tf_val = cm["task_file_primary_score"]
+                    tf_str = f"{tf_val:.6f}" if isinstance(tf_val, (int, float)) else str(tf_val)
+                    print(
+                        f"      consolidated score drift: {cm['task']} "
+                        f"metrics-all={cm['consolidated_primary_score']:.6f} != task_file={tf_str}"
+                    )
+            if item.get("duplicate_tasks"):
+                print(f"      duplicate tasks: {', '.join(item['duplicate_tasks'])}")
+        else:
+            print(f"  [{item['status'].upper()}] {item['file']} (tasks={item.get('result_tasks')}/{item.get('declared_tasks')})")
+            for m in item.get("missing", []):
+                print(f"      missing: {m['task']} ({m['reason']})")
+            for nf in item.get("non_finite_metrics", []):
+                print(f"      non-finite metric: {nf['task']}.{nf['metric']}={nf['value']}")
+            for mk, ac in item.get("all_aggregate_checks", {}).items():
+                if not ac["matches_equal_task"]:
+                    recomp_str = f"{ac['equal_task_recomputed']:.6f}" if ac["equal_task_recomputed"] is not None else "n/a"
+                    print(
+                        f"      all-aggregate drift ({mk}): published={ac['published']:.6f} "
+                        f"recomputed={recomp_str} "
+                        f"({ac['contributing_tasks']}/{ac['total_result_tasks']} tasks)"
+                    )
+
+
 def _cmd_omissions(args: argparse.Namespace) -> int:
     if args.limit < 1:
         raise ValueError("--limit must be >= 1")
@@ -95,162 +254,28 @@ def _cmd_omissions(args: argparse.Namespace) -> int:
     if args.json:
         _emit_json(report)
     else:
-        s = report["summary"]
-        print(
-            f"evalcheck omissions [{report['format']}]  target={report['target']}\n"
-            f"  checks={report['total_checks']}  ok={s['ok']}  "
-            f"incomplete={s['incomplete']}  mismatch={s['mismatch']}  renamed_keys={s['renamed_keys']}"
-        )
-        lim_line = _limited_summary_line(report)
-        if lim_line:
-            print(lim_line)
-        display_items = [item for item in report["reports"] if args.verbose or item["status"] != "ok"]
-        shown = 0
-        for item in display_items:
-            shown += 1
-            if shown > args.limit and not args.verbose:
-                remaining = len(display_items) - args.limit
-                print(f"  ... ({remaining} more non-ok checks; pass --verbose or --json for full output)")
-                break
-            if item["format"] == "lm-eval" and item.get("mode") == "standalone":
-                mets_list = item.get("metrics_checked") or ([item["metric"]] if item.get("metric") else [])
-                mets_str = ",".join(mets_list) if mets_list else "n/a"
-                bin_suffix = (
-                    f" | binary_int_checked={item['binary_metrics_checked']:,}"
-                    if item.get("binary_metrics_checked")
-                    else ""
-                )
-                # A group with no score of its own is checked task by task, under its own name.
-                scope = "standalone"
-                if item.get("group") and item.get("group_aggregate") == "none":
-                    scope = f"{item['group']} (no group score)"
-                elif item.get("group") and item.get("group_aggregate") == "missing":
-                    scope = f"{item['group']} (group score missing)"
-                print(
-                    f"  [{item['status'].upper()}] {item['model']} | {scope} | {mets_str} | "
-                    f"{item['scored_tasks']}/{item['declared_tasks']} tasks "
-                    f"({item['scored_rows']:,}/{item['declared_rows']:,} rows){bin_suffix}"
-                )
-                for miss in item["missing"]:
-                    extra_parts = []
-                    if "logged_correct" in miss:
-                        extra_parts.append(f"logged_correct={miss['logged_correct']}")
-                    if "orphaned_suffixed_result_key" in miss:
-                        extra_parts.append(f"orphaned_result_key={miss['orphaned_suffixed_result_key']}")
-                    extra = (" " + " ".join(extra_parts)) if extra_parts else ""
-                    print(
-                        f"      missing: {miss['task']} ({miss['reason']}, config={miss['config_key']}, "
-                        f"rows={miss['effective_rows']}{extra})"
-                    )
-                for im in item.get("integer_count_mismatches", []):
-                    print(
-                        f"      integer-count mismatch: {im['task']} [{im['metric']}] "
-                        f"val={im['value']:.8f} != {im['nearest_count']}/{im['effective_rows']} "
-                        f"(err={im['abs_error']:.3e})"
-                    )
-                for rc in item.get("renamed_configs", []):
-                    print(f"      renamed config: {rc['task']} -> {rc['config_key']}")
-                _print_limited_tasks(item)
-                if "samples_verified" in item:
-                    sv = item["samples_verified"]
-                    print(
-                        f"      samples ({sv['verification_scope']}): "
-                        f"tasks={sv['tasks_verified']:,} rows={sv['total_rows']:,}"
-                    )
-            elif item["format"] == "lm-eval":
-                nested_tag = f" [nested d={item['nesting_depth']}]" if item.get("nested") else ""
-                pub_str = f"{item['published']:.6f}" if item["published"] is not None else "non-finite"
-                print(
-                    f"  [{item['status'].upper()}] {item['model']} | {item['group']}{nested_tag} | {item['metric']} | "
-                    f"{item['scored_tasks']}/{item['declared_tasks']} leaf tasks "
-                    f"({item['scored_rows']:,}/{item['declared_rows']:,} rows) | "
-                    f"published={pub_str}"
-                )
-                for miss in item["missing"]:
-                    extra_parts = []
-                    if "logged_correct" in miss:
-                        extra_parts.append(f"logged_correct={miss['logged_correct']}")
-                    if "orphaned_suffixed_result_key" in miss:
-                        extra_parts.append(f"orphaned_result_key={miss['orphaned_suffixed_result_key']}")
-                    extra = (" " + " ".join(extra_parts)) if extra_parts else ""
-                    print(
-                        f"      missing: {miss['task']} ({miss['reason']}, config={miss['config_key']}, "
-                        f"rows={miss['effective_rows']}{extra})"
-                    )
-                for cg in item.get("missing_child_groups", []):
-                    print(f"      missing child group: {cg['group']} ({cg['reason']})")
-                for icg in item.get("invalid_child_groups", []):
-                    print(f"      child group mismatch: {icg['group']} (published={icg['published']:.6f})")
-                for im in item.get("integer_count_mismatches", []):
-                    print(
-                        f"      integer-count mismatch: {im['task']} [{im['metric']}] "
-                        f"val={im['value']:.8f} != {im['nearest_count']}/{im['effective_rows']} "
-                        f"(err={im['abs_error']:.3e})"
-                    )
-                for rc in item.get("renamed_configs", []):
-                    print(f"      renamed config: {rc['task']} -> {rc['config_key']}")
-                _print_limited_tasks(item)
-                if "samples_verified" in item:
-                    sv = item["samples_verified"]
-                    if sv["matched_repaired_mean"] is not None and sv["delta_pp"] is not None:
-                        print(
-                            f"      samples ({sv['verification_scope']}): {sv['total_correct']:,}/{sv['total_rows']:,} "
-                            f"repaired[{sv['matched_rule']}]={sv['matched_repaired_mean']:.6f} ({sv['delta_pp']:+.4f} pp)"
-                        )
-                    else:
-                        dr = f"{sv['delta_row_pp']:+.4f} pp" if sv["delta_row_pp"] is not None else "n/a"
-                        dt = f"{sv['delta_equal_task_pp']:+.4f} pp" if sv["delta_equal_task_pp"] is not None else "n/a"
-                        print(
-                            f"      samples ({sv['verification_scope']}): {sv['total_correct']:,}/{sv['total_rows']:,} "
-                            f"repaired_row={sv['repaired_row_mean']:.6f} ({dr})  "
-                            f"repaired_task={sv['repaired_equal_task_mean']:.6f} ({dt})"
-                        )
-            elif item["format"] == "olmes":
-                print(
-                    f"  [{item['status'].upper()}] {item['file']} "
-                    f"(scored={item['scored_tasks']}/{item['declared_tasks']}, "
-                    f"predictions_checked={item.get('predictions_verified_tasks', 0)}/{item['declared_tasks']})"
-                )
-                for mp in item.get("missing_primary", []):
-                    print(f"      missing primary_score: {mp['task']} ({mp['reason']})")
-                for nf in item.get("non_finite_metrics", []):
-                    print(f"      non-finite metric: {nf['task']}.{nf['metric']}={nf['value']}")
-                for im in item.get("instance_mismatches", []):
-                    print(
-                        f"      instance drift: {im['task']} declared={im.get('declared_instances')} "
-                        f"predictions={im.get('prediction_rows')} {im.get('reason', '')}".rstrip()
-                    )
-                if item.get("missing_from_consolidated"):
-                    print(f"      omitted from metrics-all.jsonl: {', '.join(item['missing_from_consolidated'])}")
-                if item.get("missing_from_summary"):
-                    print(f"      omitted from metrics.json: {', '.join(item['missing_from_summary'])}")
-                if item.get("duplicate_summary_tasks"):
-                    print(f"      repeated in metrics.json: {', '.join(item['duplicate_summary_tasks'])}")
-                if item.get("consolidated_score_mismatches"):
-                    for cm in item["consolidated_score_mismatches"]:
-                        tf_val = cm["task_file_primary_score"]
-                        tf_str = f"{tf_val:.6f}" if isinstance(tf_val, (int, float)) else str(tf_val)
-                        print(
-                            f"      consolidated score drift: {cm['task']} "
-                            f"metrics-all={cm['consolidated_primary_score']:.6f} != task_file={tf_str}"
-                        )
-                if item.get("duplicate_tasks"):
-                    print(f"      duplicate tasks: {', '.join(item['duplicate_tasks'])}")
-            else:
-                print(f"  [{item['status'].upper()}] {item['file']} (tasks={item.get('result_tasks')}/{item.get('declared_tasks')})")
-                for m in item.get("missing", []):
-                    print(f"      missing: {m['task']} ({m['reason']})")
-                for nf in item.get("non_finite_metrics", []):
-                    print(f"      non-finite metric: {nf['task']}.{nf['metric']}={nf['value']}")
-                for mk, ac in item.get("all_aggregate_checks", {}).items():
-                    if not ac["matches_equal_task"]:
-                        recomp_str = f"{ac['equal_task_recomputed']:.6f}" if ac["equal_task_recomputed"] is not None else "n/a"
-                        print(
-                            f"      all-aggregate drift ({mk}): published={ac['published']:.6f} "
-                            f"recomputed={recomp_str} "
-                            f"({ac['contributing_tasks']}/{ac['total_result_tasks']} tasks)"
-                        )
+        _print_omissions_text(report, verbose=args.verbose, limit=args.limit)
     return 0 if report["passed"] else 1
+
+
+DEMO_DIR = Path(__file__).resolve().parent / "demo_data" / "lm_eval_omission"
+
+
+def _cmd_demo(args: argparse.Namespace) -> int:
+    """Run the omissions check on a small made-up lm-eval result file that ships with the package."""
+    report = audit_path(DEMO_DIR, group="demo_suite")
+    report["target"] = "bundled example"
+    item = report["reports"][0]
+    print(
+        f"A made-up lm-eval result file: {item['declared_tasks']} tasks, "
+        f"{item['missing_tasks_count']} of them with a label and no score.\n"
+    )
+    _print_omissions_text(report)
+    print(
+        "\nOn your own results: evalcheck omissions path/to/results\n"
+        "It exits 1 when a task is missing, so a CI job stops there."
+    )
+    return 0
 
 
 def _cmd_ties(args: argparse.Namespace) -> int:
@@ -1080,6 +1105,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--html-out", help="Write a self-contained interactive HTML report to this path")
     p_cmp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_cmp.set_defaults(func=_cmd_compare)
+
+    p_demo = sub.add_parser("demo", help="Run the omissions check on a small bundled example. Needs no files.", allow_abbrev=False)
+    p_demo.set_defaults(func=_cmd_demo)
 
     for cmd_name in ("check", "audit"):
         p_chk = sub.add_parser(cmd_name, help="Unified CI preflight gate (omissions + stability + optional rollouts).", allow_abbrev=False)
