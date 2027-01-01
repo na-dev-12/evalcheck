@@ -1,12 +1,12 @@
-# Global PIQA Archive Audit: Silent Task Omissions, Tie Concentration, and Observational Rerun Differences
+# Global PIQA archive: missing tasks, ties and rerun differences
 
-In the pinned October 9–12, 2025 Hugging Face snapshot of [`baber/global-piqa-evals`](https://huggingface.co/datasets/baber/global-piqa-evals/tree/4e5ffe9c256f2f7471f95fd9c6079c45da9c2961) (`4e5ffe9c256f2f7471f95fd9c6079c45da9c2961`), every `results_*.json` file lists **97** language varieties under `group_subtasks["global_piqa"]` and saves 97 timestamp-matched `samples_*.jsonl` logs (100 binary questions each). Across all **126** timestamped runs (**124** distinct model names; two models appear twice under different run arguments), that is 12,222 sample files and **1,222,200** scored responses.
+In the pinned October 9 to 12, 2025 Hugging Face snapshot of [`baber/global-piqa-evals`](https://huggingface.co/datasets/baber/global-piqa-evals/tree/4e5ffe9c256f2f7471f95fd9c6079c45da9c2961) (`4e5ffe9c256f2f7471f95fd9c6079c45da9c2961`), every `results_*.json` file lists **97** language varieties under `group_subtasks["global_piqa"]` and saves 97 timestamp-matched `samples_*.jsonl` logs (100 binary questions each). Across all **126** timestamped runs (**124** distinct model names; two models appear twice under different run arguments), that is 12,222 sample files and **1,222,200** scored responses.
 
-Three concrete findings emerge across omissions, tie policies, float-grid compatibility, and repeated-model reruns:
+Three findings:
 
 1. Every published `global_piqa` group score in this archive silently excludes 100% of the standard Slovak and Slovenian tasks (`mrl_slk_latn`, `mrl_slv_latn`), even though all underlying answers remain recoverable in the saved sample logs.
-2. Restoring those two language varieties reverses **37** of 7,875 pairwise rankings across all 126 runs (**36** of 7,626 pairs on the 124 deduplicated models). As descriptive context, by Cauchy-Schwarz **no** leave-1-out or leave-2-out reversal on any equal-weighted 97-task additive matrix can have task-clustered `|t| >= 1.4217` (strictly below `t_{96, 0.975} = 1.9850`) — an algebraic constraint, not an empirical discovery. Empirically, `0 / 37` omission flips, `0 / 41` expected-uniform-score tie-break flips, and `0 / 78` first-vs-last tie flips occurred on model pairs clearing an unadjusted baseline item-level McNemar `|z| >= 1.96`.
-3. Exact byte-normalized ties (`11,965` across `111 / 126` runs) concentrate heavily in weaker models and specific scripts (up to `93 / 100` Cantonese items on two models), while observational reruns of the two duplicated models shift `35.49%`–`47.34%` of stored option log-likelihoods and flip `22`–`133` decisions.
+2. Restoring those two language varieties reverses **37** of 7,875 pairwise rankings across all 126 runs (**36** of 7,626 pairs on the 124 deduplicated models). As descriptive context, by Cauchy-Schwarz **no** leave-1-out or leave-2-out reversal on any equal-weighted 97-task additive matrix can have task-clustered `|t| >= 1.4217` (strictly below `t_{96, 0.975} = 1.9850`). That follows from algebra alone and would hold for any such table. Empirically, `0 / 37` omission flips, `0 / 41` expected-uniform-score tie-break flips, and `0 / 78` first-vs-last tie flips occurred on model pairs clearing an unadjusted baseline item-level McNemar `|z| >= 1.96`.
+3. Exact byte-normalized ties (`11,965` across `111 / 126` runs) concentrate heavily in weaker models and specific scripts (up to `93 / 100` Cantonese items on two models), while observational reruns of the two duplicated models shift `35.49%` to `47.34%` of stored option log-likelihoods and flip `22` to `133` decisions.
 
 ## Reproducing from the pinned Hugging Face archive
 
@@ -33,7 +33,7 @@ evalcheck omissions <extracted_dir> --group global_piqa --samples
 
 Every one of the **378** published group averages (`acc`, `acc_norm`, `acc_bytes` across 126 runs) reproduces to `1e-12` using **95** tasks rather than 97.
 
-Two entries in every results JSON — standard Slovak (`mrl_slk_latn`) and standard Slovenian (`mrl_slv_latn`) — contain only an alias string and zero numeric metrics:
+Two entries in every results JSON, standard Slovak (`mrl_slk_latn`) and standard Slovenian (`mrl_slv_latn`), contain only an alias string and zero numeric metrics:
 
 ```json
 "mrl_slk_latn": { "alias": " - mrl_slk_latn" }
@@ -54,7 +54,7 @@ Even with small overall mean shifts (max `acc_bytes` shift **0.296 pp**, median 
 
 ## 2. Leave-k-out baseline, Cauchy-Schwarz constraint, and baseline McNemar distinguishability
 
-To contextualize 36–37 pairwise rank reversals on the 97-task `acc_bytes` matrix (`repaired_97tasks.tsv`), we examine three complementary baselines:
+To put 36 to 37 pairwise rank reversals on the 97-task `acc_bytes` matrix (`repaired_97tasks.tsv`) in context, I compare them against three baselines:
 
 **1. Exhaustive leave-one-out and leave-two-out task drops (`evalcheck stability`):**
 - **Drop 1 task (97 drops, all 126 runs):** min **15**, median **32**, max **80** (`mrl_ind_latn`).
@@ -78,14 +78,14 @@ abs(t) < sqrt(k * (T - 1) / (T - k))
 
 For `T = 97`:
 - Any leave-1-out reversal satisfies `abs(t) < 1.0000`.
-- Any leave-2-out reversal satisfies `abs(t) < sqrt(192 / 95) = 1.421637...` (conservative upward-rounded bound **`< 1.4217`**) — strictly below the two-sided Student-`t` reference cutoff `t_{96, 0.975} = 1.9850` (`1.984984...`).
+- Any leave-2-out reversal satisfies `abs(t) < sqrt(192 / 95) = 1.421637...` (conservative upward-rounded bound **`< 1.4217`**), which is strictly below the two-sided Student-`t` reference cutoff `t_{96, 0.975} = 1.9850` (`1.984984...`).
 
 Consequently, zero task-clustered significant leave-2-out reversals across 4,656 drops is an algebraic consequence of the formula for any 97-task equal-weighted additive matrix, not an empirical discovery about Global PIQA. `evalcheck stability` reports both the unrounded bound (`max_possible_flippable_t`) and upward-rounded strict bound (`conservative_upper_bound`) alongside estimated paired task-clustered SE (`median_SE_mean = 0.7723` answers/task = `0.772 pp`, `median_SE_sum = 74.91` answers across the 124 unique models; note that treating 97 overlapping language varieties as independent clusters is a descriptive approximation and the 7,626 pairwise comparisons are unadjusted for multiplicity).
 
 **3. Descriptive baseline item-level McNemar distinguishability and tie-policy perturbations:**
 Across all 1,222,200 rows (`examples/audit_git_archive.py --study-tables`), there are **11,965 exact byte-normalized ties** across **111 of 126 runs** (`0` differences between IEEE-754 binary64 comparison and exact rational `Fraction` arithmetic). `lm-eval`'s binary scorer (`v > u`) selects option 0 on every tie (`gold == 0` occurs `6,172` times vs `gold == 1` `5,793` times). Comparing ranks computed from **expected uniform tie-break scores (`0.5` credit per tie)** against first-choice tie-breaking reverses **41** pairs (note: ranking by expected uniform scores can differ from expected rank under random tie-breaking); flipping to last-choice (`>=`) reverses **78** pairs (`13` overlap with the 37 omission flips).
 
-As a descriptive check of baseline distinguishability on the unperturbed 97-task first-choice scores (all 126 runs, 7,875 pairs; unadjusted asymptotic McNemar `z = |n10 - n01| / sqrt(n10 + n01)` under item independence — not a post-selection test of the perturbation effect itself, and absence of baseline `|z| >= 1.96` does not prove model equivalence):
+As a descriptive check of baseline distinguishability on the unperturbed 97-task first-choice scores (all 126 runs, 7,875 pairs; unadjusted asymptotic McNemar `z = |n10 - n01| / sqrt(n10 + n01)` under item independence. This is not a post-selection test of the perturbation effect itself, and absence of baseline `|z| >= 1.96` does not prove model equivalence):
 
 | Perturbation (7,875 pairs across 126 runs, `acc_bytes`) | Raw reversals | Reversals on pairs with baseline McNemar `abs(z) >= 1.96` | Max baseline `abs(z_McNemar)` among reversals |
 | --- | ---: | ---: | ---: |
@@ -111,8 +111,8 @@ Stratifying the 126 runs by 97-task `acc_bytes` capability tier (`examples/audit
 | Capability tier (by 97-task `acc_bytes`) | Runs | Mean acc | Exact ties (mean / median per run) | Runs with ties | Strict per-byte gaps `0 < abs(u - v) < 0.01` |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **Top 20** (`gemma-3-12b-pt` to `Llama-3.1-8B-Instruct`) | 20 | 63.66% | 1,165 (**58.2** / 60.5) | 19 / 20 | 16,743 (8.63%) |
-| **Ranks 21–63** | 43 | 57.44% | 2,755 (**64.1** / 77.0) | 37 / 43 | 39,723 (9.52%) |
-| **Ranks 64–106** | 43 | 54.29% | 3,184 (**74.0** / 86.0) | 37 / 43 | 40,582 (9.73%) |
+| **Ranks 21-63** | 43 | 57.44% | 2,755 (**64.1** / 77.0) | 37 / 43 | 39,723 (9.52%) |
+| **Ranks 64-106** | 43 | 54.29% | 3,184 (**74.0** / 86.0) | 37 / 43 | 40,582 (9.73%) |
 | **Bottom 20** | 20 | 52.30% | 4,861 (**243.1** / 133.0) | 18 / 20 | 17,331 (8.93%) |
 | **All 126 runs** | **126** | **56.54%** | **11,965 (95.0 / 80.5)** | **111 / 126** | **114,379 (9.36%)** |
 
