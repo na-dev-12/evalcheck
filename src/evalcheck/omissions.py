@@ -223,19 +223,23 @@ def _resolve_leaf_tasks(
 
 
 def _group_has_no_aggregate(slot: Any, groups_slot: Any = None) -> bool:
-    """True when a group's `results` entry carries no metric keys at all.
+    """True when lm-eval marked a group's `results` entry as having no score of its own.
 
     lm-eval writes such an entry for a group defined without `aggregate_metric_list`:
     `{"alias": ..., " ": " "}` at `fa9330f9` (`evaluator_utils.py`) and
     `{"alias": ..., "name": ...}` at `65a25f43` (`api/group.py`), and leaves the group out
     of `groups`. There is no group score to recompute, so only the member tasks can be checked.
-    A group that still has metrics under `groups` is not treated this way.
+
+    An entry with no metric keys and neither mark is a different thing: a group that should
+    have a score and lost it (`{"alias": ...}` at `fa9330f9`, `{"alias", "name", "sample_len"}`
+    at `65a25f43`, both written when no member task had the metric). That one is not treated
+    as scoreless, and neither is a group that still has metrics under `groups`.
     """
     if not isinstance(slot, dict) or any("," in k for k in slot):
         return False
     if isinstance(groups_slot, dict) and any("," in k for k in groups_slot):
         return False
-    return True
+    return " " in slot or ("name" in slot and "sample_len" not in slot)
 
 
 def _limited_task_entry(task: str, config_key: str | None, ns_entry: Any, eff: int | None) -> dict[str, Any] | None:
@@ -1029,7 +1033,12 @@ def audit_lm_eval_file(
         group_slot = results[grp]
         _need(isinstance(group_slot, dict), f"group {grp!r} results entry is not an object")
 
-        if _group_has_no_aggregate(group_slot, groups_map.get(grp)):
+        no_aggregate = _group_has_no_aggregate(group_slot, groups_map.get(grp))
+        # No metric keys and no lm-eval "no score" mark: the group lost its score. With no --metric
+        # to look for, its tasks are still checked and the group is reported as incomplete, so one
+        # damaged group does not stop the check of the rest of the file.
+        score_missing = not no_aggregate and metric is None and not any("," in k for k in group_slot)
+        if no_aggregate or score_missing:
             leaf_cfg_keys: set[str] = set()
             for lt in leaf_members:
                 cfgs = task_to_config_keys.get(lt, [])
@@ -1066,7 +1075,9 @@ def audit_lm_eval_file(
                 _force_require_task_hashes=bool(task_hashes),
             )[0]
             na_report["group"] = grp
-            na_report["group_aggregate"] = "none"
+            na_report["group_aggregate"] = "none" if no_aggregate else "missing"
+            if score_missing:
+                na_report["status"] = "incomplete"
             na_report["nested"] = is_nested
             na_report["nesting_depth"] = nesting_depth
             reports.append(na_report)

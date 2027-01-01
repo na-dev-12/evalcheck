@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from evalcheck.html_report import render_html_report
 from evalcheck.omissions import audit_lm_eval_file, audit_path, detect_format
 
 
@@ -487,6 +488,65 @@ class TestGroupsWithoutAggregate(unittest.TestCase):
             broken = audit_path(p, group="parent")
             self.assertFalse(broken["passed"])
             self.assertEqual([m["task"] for m in broken["reports"][0]["missing"]], ["c_b"])
+
+    def test_child_group_that_lost_its_score_is_not_mistaken_for_a_scoreless_one(self) -> None:
+        """Only lm-eval's own marks (`" "`, or `name` without `sample_len`) mean "no score by design"."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            payload = {
+                "model_name": "demo/nested-lost",
+                "group_subtasks": {"parent": ["child", "p_a"], "child": ["c_a", "c_b"]},
+                "results": {
+                    "parent": {"acc,none": 0.5, "alias": "parent"},
+                    "child": {"alias": " - child"},
+                    "p_a": {"acc,none": 0.5},
+                    "c_a": {"acc,none": 0.25},
+                    "c_b": {"acc,none": 0.75},
+                },
+                "configs": {k: {"task": k} for k in ("p_a", "c_a", "c_b")},
+                "n-samples": {k: {"original": 100, "effective": 100} for k in ("p_a", "c_a", "c_b")},
+            }
+            for lost in ({"alias": " - child"}, {"alias": " - child", "name": "child", "sample_len": 200}):
+                payload["results"]["child"] = lost
+                p.write_text(json.dumps(payload), encoding="utf-8")
+                out = audit_path(p, group="parent")
+                self.assertFalse(out["passed"], lost)
+                self.assertEqual(out["reports"][0]["status"], "incomplete")
+                self.assertEqual(
+                    out["reports"][0]["missing_child_groups"],
+                    [{"group": "child", "reason": "missing_or_non_finite_child_group"}],
+                )
+
+            for marked in ({"alias": " - child", " ": " "}, {"alias": " - child", "name": "child"}):
+                payload["results"]["child"] = marked
+                p.write_text(json.dumps(payload), encoding="utf-8")
+                self.assertTrue(audit_path(p, group="parent")["passed"], marked)
+
+    def test_group_that_lost_its_score_is_reported_and_the_rest_is_still_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            payload = _mixed_payload()
+            payload["results"]["tagonly"] = {"alias": "tagonly"}
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            out = audit_path(p)
+            self.assertFalse(out["passed"])
+            by_group = {r["group"]: r for r in out["reports"]}
+            self.assertEqual(by_group["tagonly"]["status"], "incomplete")
+            self.assertEqual(by_group["tagonly"]["group_aggregate"], "missing")
+            self.assertEqual(by_group["tagonly"]["missing"], [])
+            self.assertEqual(by_group["tagonly"]["scored_tasks"], 2)
+            self.assertEqual([m["task"] for m in by_group["suite"]["missing"]], ["s_b"])
+
+            # Its tasks are fine, but the group still cannot pass on its own.
+            payload["results"]["s_b"] = {"acc,none": 0.5, "alias": " - s_b"}
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            alone = audit_path(p)
+            self.assertFalse(alone["passed"])
+            self.assertEqual(alone["summary"], {"ok": 1, "incomplete": 1, "mismatch": 0, "renamed_keys": 0})
+
+            html = render_html_report("omissions", alone, label=str(p))
+            self.assertIn("tagonly (group score missing)", html)
+            self.assertIn("group_score_missing", html)
 
     def test_group_with_only_stderr_keys_is_still_an_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

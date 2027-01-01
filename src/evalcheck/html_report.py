@@ -1537,11 +1537,11 @@ def _render_omissions_sections(report: dict[str, Any], *, include_verdict: bool 
         r_mode = str(r.get("mode") or r.get("format") or fmt)
         r_group = r.get("group")
         if r_mode == "standalone":
-            scope_str = (
-                f"{r_group} (no group score)"
-                if r.get("group_aggregate") == "none" and r_group
-                else "standalone"
-            )
+            scope_str = "standalone"
+            if r_group and r.get("group_aggregate") == "none":
+                scope_str = f"{r_group} (no group score)"
+            elif r_group and r.get("group_aggregate") == "missing":
+                scope_str = f"{r_group} (group score missing)"
             mets = r.get("metrics_checked") or ([r["metric"]] if r.get("metric") else [])
             met_str = ", ".join(str(m) for m in mets) if mets else "n/a"
         elif r.get("format") == "lm-eval":
@@ -1612,6 +1612,17 @@ def _render_omissions_sections(report: dict[str, Any], *, include_verdict: bool 
                     "recomputed": recomp_str,
                     "reason": "groups_map_inconsistent",
                 })
+
+        if r.get("group_aggregate") == "missing":
+            r_agg_issues += 1
+            agg_mismatch_rows.append({
+                "model": r_model,
+                "scope": scope_str,
+                "metric": met_str,
+                "published": "non-finite / missing",
+                "recomputed": "n/a",
+                "reason": "group_score_missing",
+            })
 
         le_agg_failures = [
             (mk_le, ac_le)
