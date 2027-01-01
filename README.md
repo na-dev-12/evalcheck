@@ -2,7 +2,7 @@
 
 I wanted to know whether the average on a public benchmark covered every task it named. In one public archive it did not. Two of its 97 languages had a label and no score in every result file, and each published average skipped them without an error.
 
-evalcheck reads the files an evaluation run writes and fails the job when a score does not cover what it says it covers. It is for people who publish or compare scores from lm-evaluation-harness, OLMES or LightEval.
+evalcheck reads the files an evaluation run writes and fails the job when a score does not cover what it says it covers. It is for people who publish or compare evaluation scores.
 
 ## Try it
 
@@ -27,7 +27,7 @@ On your own results: evalcheck omissions path/to/results
 It exits 1 when a task is missing, so a CI job stops there.
 ```
 
-`pip install evalcheck` gets you a different project. That name on PyPI belongs to someone else. The `v0.7.0` tag is older than `main` and does not have `demo`.
+`pip install evalcheck` gets you a different project. That name on PyPI belongs to someone else.
 
 ## On your own results
 
@@ -56,7 +56,7 @@ Flags, input formats and a command to try for each are in [docs/commands.md](doc
 
 **AIME-25 answers from OpenR1-Distill-7B.** The [archive](https://huggingface.co/datasets/open-r1/details-open-r1_OpenR1-Distill-7B) holds 1,920 generated answers to 30 questions. Scoring the boxed answer that follows the model's thinking marks 82 more of them correct than the archived score does. 46 of those 82 are answers to one question. Tested across the 30 questions, the gain has p = 0.099.
 
-**MultiBLiMP.** This [archive](https://huggingface.co/datasets/catherinearnett/apertus_multiblimp) has 327 result files. 40 of them are full reports, each on 101 languages with no group average at all. All 40 pass, which is also a result.
+**MultiBLiMP.** This [archive](https://huggingface.co/datasets/catherinearnett/apertus_multiblimp) has 327 result files. 40 of them are full reports, each on 101 languages with no group average. All 40 pass, which is also a result.
 
 Commands and full output for all three are in [docs/public-archives.md](docs/public-archives.md).
 
