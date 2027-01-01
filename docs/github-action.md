@@ -1,6 +1,6 @@
 # Use in GitHub Actions
 
-Drop `evalcheck` into any CI workflow as a composite action. It installs nothing besides itself:
+Drop `evalcheck` into any CI workflow as a composite action. It sets up Python and installs only itself:
 
 ```yaml
 - uses: na-dev-12/evalcheck@v0.7.0
