@@ -135,9 +135,9 @@ Computing exact rational worst-case additive raw-nat flip bounds across all **1,
 | Worst-case additive raw-nat threshold | Single-option bound `abs(u-v) * min(b0, b1)` | Simultaneous 2-option `l_inf` bound `abs(u-v) * b0*b1 / (b0+b1)` |
 | --- | ---: | ---: |
 | `< 0.0001` nats | 14 (0.001%) | 18 (0.001%) |
-| `< 0.001` nats | 43 (0.004%) | 89 (0.007%) |
+| `< 0.001` nats | 43 (0.004%) | 87 (0.007%) |
 | `< 0.01` nats | 831 (0.068%) | 1,850 (0.151%) |
-| `< 0.1` nats | 11,834 (0.968%) | 23,603 (1.931%) |
+| `< 0.1` nats | 11,778 (0.964%) | 23,629 (1.933%) |
 | `< 0.25` nats | 30,610 (2.505%) | 60,757 (4.971%) |
 | `< 0.5` nats | 63,823 (5.222%) | 126,719 (10.368%) |
 | `< 1.0` nat | 133,018 (10.883%) | 256,080 (20.952%) |
