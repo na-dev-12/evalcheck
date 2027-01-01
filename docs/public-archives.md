@@ -83,7 +83,7 @@ evalcheck compare [rollout_exact]  passed=True  matched=1,920 pairs (30 prompts)
 
 ## 2. Global PIQA archive (`baber/global-piqa-evals`, `1,222,200` answers)
 
-Full study and tables in [`global-piqa-study.md`](global-piqa-study.md). Reproduce end-to-end from the pinned [`4e5ffe9c`](https://huggingface.co/datasets/baber/global-piqa-evals/tree/4e5ffe9c256f2f7471f95fd9c6079c45da9c2961) snapshot (`126` runs / `124` unique models, `97` language varieties; took 98 seconds on Apple Silicon when I last ran it, verifying all `35,910` published task means and cross-run `(prompt, solution0, solution1, label)` SHA-256 digests):
+Full study and tables in [`global-piqa-study.md`](global-piqa-study.md). Reproduce end-to-end from the pinned [`4e5ffe9c`](https://huggingface.co/datasets/baber/global-piqa-evals/tree/4e5ffe9c256f2f7471f95fd9c6079c45da9c2961) snapshot (`126` runs / `124` unique models, `97` language varieties; about a minute of CPU time on Apple Silicon, verifying all `35,910` published task means and cross-run `(prompt, solution0, solution1, label)` SHA-256 digests):
 
 ```sh
 git clone --bare https://huggingface.co/datasets/baber/global-piqa-evals scores-public.git
