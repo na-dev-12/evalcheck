@@ -1167,7 +1167,7 @@ def render_compare_html(report: dict[str, Any]) -> str:
         cells = []
         for key, label, cnt, seg_cls, desc in buckets:
             pct = (cnt / n_m) * 100.0 if n_m else 0.0
-            detail_msg = f"{label}: {cnt:,} / {n_m:,} ({pct:.2f}%) — {desc}"
+            detail_msg = f"{label}: {cnt:,} / {n_m:,} ({pct:.2f}%): {desc}"
             if cnt > 0:
                 bar_segs.append(
                     f'<div class="bar-seg {seg_cls}" style="width:{pct:.4f}%" '
@@ -1433,7 +1433,7 @@ def render_compare_html(report: dict[str, Any]) -> str:
     )
 
     return _wrap_html_page(
-        title=f"evalcheck compare — {verdict_word}",
+        title=f"evalcheck compare: {verdict_word}",
         command="compare",
         body_html="\n".join(parts),
         payload=report,
@@ -1983,7 +1983,7 @@ def render_omissions_html(report: dict[str, Any]) -> str:
     verdict_word = "PASSED" if report.get("passed") else "GATE FAILED"
     body = _render_omissions_sections(report, include_verdict=True)
     return _wrap_html_page(
-        title=f"evalcheck omissions — {verdict_word}",
+        title=f"evalcheck omissions: {verdict_word}",
         command="omissions",
         body_html=body,
         payload=report,
@@ -2115,7 +2115,7 @@ def render_rollout_html(report: dict[str, Any], *, source_label: str = "") -> st
     verdict_word = "PASSED" if report.get("passed") else "GATE FAILED"
     body = _render_rollout_sections(report, include_verdict=True, source_label=source_label)
     return _wrap_html_page(
-        title=f"evalcheck rollout — {verdict_word}",
+        title=f"evalcheck rollout: {verdict_word}",
         command="rollout",
         body_html=body,
         payload=report,
@@ -2243,7 +2243,7 @@ def render_stability_html(report: dict[str, Any], *, target_label: str = "") -> 
     verdict_word = "PASSED" if report.get("passed", True) else "GATE FAILED"
     body = _render_stability_sections(report, include_verdict=True, target_label=target_label)
     return _wrap_html_page(
-        title=f"evalcheck stability — {verdict_word}",
+        title=f"evalcheck stability: {verdict_word}",
         command="stability",
         body_html=body,
         payload=report,
@@ -2293,7 +2293,7 @@ def render_check_html(report: dict[str, Any], *, target_label: str = "") -> str:
         parts.append(_render_rollout_sections(rl, include_verdict=False))
 
     return _wrap_html_page(
-        title=f"evalcheck check — {verdict_word}",
+        title=f"evalcheck check: {verdict_word}",
         command="check",
         body_html="\n".join(parts),
         payload=report,
@@ -2586,7 +2586,7 @@ def render_ties_html(report: dict[str, Any], *, source_label: str = "") -> str:
             )
 
     return _wrap_html_page(
-        title=f"evalcheck ties — {verdict_word}",
+        title=f"evalcheck ties: {verdict_word}",
         command="ties",
         body_html="\n".join(parts),
         payload=report,

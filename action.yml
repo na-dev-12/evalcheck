@@ -165,7 +165,7 @@ runs:
                 return
             status = "PASS" if passed else ("FAIL" if rc == 1 else "ERROR")
             lines = [
-                f"### evalcheck (`{_safe_md(mode)}`) — {status}",
+                f"### evalcheck (`{_safe_md(mode)}`): {status}",
                 "",
                 "| Field | Value |",
                 "| --- | --- |",

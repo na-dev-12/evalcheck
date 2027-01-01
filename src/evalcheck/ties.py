@@ -1,7 +1,7 @@
 """Tie-breaking, near-tie sensitivity, and excessive-tie-rate audits.
 
 Separates IEEE-754 float64 comparison (reproducing the ordering of supplied binary64
-values) from exact rational (`fractions.Fraction`) arithmetic — never truncating
+values) from exact rational (`fractions.Fraction`) arithmetic, never truncating
 repeating ratios. Also audits epsilon near-ties, exact worst-case raw-nat flip bounds
 (single-option and simultaneous two-option l_infinity), IEEE-754 BF16/FP16 output-grid
 compatibility, observational rerun differences across repeated model evaluations,

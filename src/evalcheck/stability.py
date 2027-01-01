@@ -1,7 +1,7 @@
 """Exact leave-k-out ranking stability & paired task-clustered uncertainty.
 
 Computes exact leave-1-out and leave-2-out rank reversal distributions using exact
-rational arithmetic (exact LCM integer scaling — no decimal rounding drift) over complete
+rational arithmetic (exact LCM integer scaling, no decimal rounding drift) over complete
 additive task score matrices.
 
 Key statistical & engineering guarantees:
