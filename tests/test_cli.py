@@ -264,13 +264,31 @@ class TestCLI(unittest.TestCase):
 
     def test_incomplete_average_is_explained_in_one_line(self) -> None:
         fixtures = Path(SRC_DIR).parent / "examples" / "fixtures"
-        line = "the published score is the average of the 2 tasks that have one, not of all 3"
+        line = "the published score is the average of the 2 tasks that have a score, not of all 3"
         bad = _run_cli("omissions", str(fixtures / "lm_eval_omission"), "--group", "demo_suite")
         self.assertEqual(bad.returncode, 1)
         self.assertIn(line, bad.stdout)
         clean = _run_cli("omissions", str(fixtures / "lm_eval_clean"), "--group", "demo_suite", "--verbose")
         self.assertEqual(clean.returncode, 0)
-        self.assertNotIn("the published score is the average of", clean.stdout)
+        self.assertNotIn("the published score is", clean.stdout)
+
+    def test_incomplete_average_line_reads_right_when_one_task_is_left(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_x.json"
+            p.write_text(
+                json.dumps({
+                    "model_name": "m",
+                    "group_subtasks": {"g": ["a", "b"]},
+                    "results": {"g": {"acc,none": 0.5}, "a": {"acc,none": 0.5}, "b": {"alias": " - b"}},
+                    "configs": {"a": {"task": "a"}, "b": {"task": "b"}},
+                    "n-samples": {"a": {"effective": 10}, "b": {"effective": 10}},
+                }),
+                encoding="utf-8",
+            )
+            res = _run_cli("omissions", str(p), "--group", "g")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("the published score is the 1 task that has a score, not the average of all 2", res.stdout)
+            self.assertNotIn("1 tasks", res.stdout)
 
     def test_audit_is_listed_as_the_same_command_as_check(self) -> None:
         res = _run_cli("--help")

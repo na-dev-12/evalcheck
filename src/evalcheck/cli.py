@@ -172,10 +172,13 @@ def _print_omissions_text(report: dict[str, Any], *, verbose: bool = False, limi
             for rc in item.get("renamed_configs", []):
                 print(f"      renamed config: {rc['task']} -> {rc['config_key']}")
             if item.get("matches_published") and 0 < item["scored_tasks"] < item["declared_tasks"]:
-                print(
-                    f"      the published score is the average of the {item['scored_tasks']:,} tasks that have one, "
-                    f"not of all {item['declared_tasks']:,}"
-                )
+                if item["scored_tasks"] == 1:
+                    print(f"      the published score is the 1 task that has a score, not the average of all {item['declared_tasks']:,}")
+                else:
+                    print(
+                        f"      the published score is the average of the {item['scored_tasks']:,} tasks that have a score, "
+                        f"not of all {item['declared_tasks']:,}"
+                    )
             _print_limited_tasks(item)
             if "samples_verified" in item:
                 sv = item["samples_verified"]
