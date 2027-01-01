@@ -2,7 +2,7 @@
 
 I wanted to know whether the average on a public benchmark covered every task it named. In one public archive it did not. Two of its 97 languages had a label and no score in every result file, and each published average skipped them without an error.
 
-evalcheck reads the files an evaluation run writes and fails the job when a score does not cover what it says it covers.
+evalcheck reads the files an evaluation run writes and fails the job when a score does not cover what it says it covers. It is for people who publish or compare scores from lm-evaluation-harness, OLMES or LightEval.
 
 ## Try it
 
