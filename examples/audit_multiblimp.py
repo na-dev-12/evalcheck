@@ -335,7 +335,7 @@ def run_multiblimp_audit(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--out-json", type=Path, help="Optional path to save full JSON audit receipt")
+    ap.add_argument("--out-json", type=Path, help="Optional path to save the full JSON report")
     ap.add_argument("--html-out", type=Path, help="Optional path to write interactive HTML omissions report")
     ap.add_argument(
         "--verify-planted-errors",
@@ -343,7 +343,7 @@ def main() -> int:
         help="Also run negative-control checks proving a dropped task and 1e-5 score corruption both fail",
     )
     ap.add_argument("--allow-unpinned", action="store_true", help="Allow auditing if upstream HEAD differs from PINNED_SHA")
-    ap.add_argument("--json", action="store_true", help="Emit full JSON receipt to stdout")
+    ap.add_argument("--json", action="store_true", help="Emit the full JSON report to stdout")
     args = ap.parse_args()
 
     try:

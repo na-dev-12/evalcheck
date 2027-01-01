@@ -978,13 +978,13 @@ def _cmd_check(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="evalcheck",
-        description="CI preflight integrity gate for LLM evaluation artifacts (lm-eval, OLMES, LightEval, generative rollouts).",
+        description="Check the files an LLM evaluation run wrote before you trust its score (lm-eval, OLMES, LightEval, rollout logs).",
         allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_om = sub.add_parser("omissions", help="Check lm-eval (grouped or standalone), OLMES, or LightEval for silent task omissions.", allow_abbrev=False)
+    p_om = sub.add_parser("omissions", help="Check that a score covers every task it lists (lm-eval, OLMES, LightEval).", allow_abbrev=False)
     p_om.add_argument("target", help="Result JSON file or directory of eval results")
     p_om.add_argument("--group", help="Group name (lm-eval)")
     p_om.add_argument("--metric", help="Metric with filter, e.g. acc_bytes,none (lm-eval)")
@@ -1001,7 +1001,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_om.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_om.set_defaults(func=_cmd_omissions)
 
-    p_ties = sub.add_parser("ties", help="Audit tie-breaking, near-tie margins, and global/per-subject excessive tie rates.", allow_abbrev=False)
+    p_ties = sub.add_parser("ties", help="Count tied and nearly tied answers, overall and per subject, and show what tie-breaking changes.", allow_abbrev=False)
     p_ties.add_argument("file", help="TSV file or - for stdin")
     p_ties.add_argument("--paired", action="store_true", help="Treat TSV as paired-run layout/score comparison")
     p_ties.add_argument("--arithmetic", choices=["float64", "exact"], default="float64", help="Comparison arithmetic (default: float64)")
@@ -1018,7 +1018,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ties.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_ties.set_defaults(func=_cmd_ties)
 
-    p_stab = sub.add_parser("stability", help="Compute exact leave-k-out ranking fragility and paired task-clustered uncertainty.", allow_abbrev=False)
+    p_stab = sub.add_parser("stability", help="Count the model pairs that change order when one or two tasks are dropped.", allow_abbrev=False)
     p_stab.add_argument("target", help="Complete long/wide CSV/TSV score table or directory of lm-eval JSONs")
     p_stab.add_argument("--layout", choices=["long", "wide"], default="long", help="Table layout for CSV/TSV")
     p_stab.add_argument("--run-col", default=None, help="Run identifier column")
@@ -1038,7 +1038,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stab.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_stab.set_defaults(func=_cmd_stability)
 
-    p_roll = sub.add_parser("rollout", help="Fail-closed audit for generative / CoT / verifier JSONL rollout logs.", allow_abbrev=False)
+    p_roll = sub.add_parser("rollout", help="Check a JSONL log of generated answers for cut-off answers, unparsed answers and missing samples.", allow_abbrev=False)
     p_roll.add_argument("file", help="JSONL rollout file or - for stdin")
     p_roll.add_argument("--expect-k", type=int, help="Require every prompt to have exactly k rollouts")
     p_roll.add_argument("--expected-prompts", type=int, help="Require exact unique prompt count")
@@ -1050,7 +1050,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cmp = sub.add_parser(
         "compare",
-        help="Paired baseline-vs-candidate JSONL comparison with exact significance, error-transition churn, and coverage gates.",
+        help="Compare two runs on the same prompts: is the difference significant, which answers changed, do both cover the same prompts.",
         allow_abbrev=False,
     )
     p_cmp.add_argument("run_a", help="Baseline JSONL rollout/prediction file (or - for stdin)")
@@ -1115,7 +1115,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo.set_defaults(func=_cmd_demo)
 
     for cmd_name, cmd_help in (
-        ("check", "Unified CI preflight gate (omissions + stability + optional rollouts)."),
+        ("check", "Run omissions, stability and, if given, rollout in one go."),
         ("audit", "Same as check."),
     ):
         p_chk = sub.add_parser(cmd_name, help=cmd_help, allow_abbrev=False)
