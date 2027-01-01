@@ -56,6 +56,17 @@ def _reject_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON numeric constant: {token!r}")
 
 
+def _loads_jsonl_line(line: str, line_no: int, label: str | None = None) -> Any:
+    """Parse one JSONL line; a bad line is reported with its line number (and file label if given)."""
+    where = f"{label} line {line_no}" if label else f"line {line_no}"
+    try:
+        return json.loads(line, object_pairs_hook=_strict_pairs, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{where}: not valid JSON ({exc.msg} at column {exc.colno})") from exc
+    except ValueError as exc:
+        raise ValueError(f"{where}: {exc}") from exc
+
+
 def _is_prob(val: Any) -> bool:
     if isinstance(val, bool):
         return False
@@ -215,7 +226,7 @@ def audit_rollouts(
         line = raw_line.strip()
         if not line:
             continue
-        rec = json.loads(line, object_pairs_hook=_strict_pairs, parse_constant=_reject_constant)
+        rec = _loads_jsonl_line(line, line_no)
         if not isinstance(rec, dict):
             raise ValueError(f"line {line_no}: rollout record must be a JSON object")
 

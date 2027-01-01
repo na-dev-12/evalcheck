@@ -24,11 +24,10 @@ from evalcheck.rollout import (
     _format_scalar_id,
     _is_extracted_missing,
     _is_prob,
+    _loads_jsonl_line,
     _parse_strict_bool,
-    _reject_constant,
     _resolve_prompt_id,
     _resolve_sample_id,
-    _strict_pairs,
     _validate_rate,
 )
 from evalcheck.stability import _reg_inc_beta
@@ -237,7 +236,7 @@ def _parse_run_stream(stream: TextIO, label: str, group_field: str | None = None
         line = raw_line.strip()
         if not line:
             continue
-        rec = json.loads(line, object_pairs_hook=_strict_pairs, parse_constant=_reject_constant)
+        rec = _loads_jsonl_line(line, line_no, label)
         if not isinstance(rec, dict):
             raise ValueError(f"{label} line {line_no}: record must be a JSON object")
 

@@ -123,6 +123,15 @@ class TestRollout(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit_rollouts(_jsonl([{"id": "q1", "correct": 1}]), max_truncation_rate=2.0)
 
+    def test_bad_json_line_is_reported_with_its_line_number(self) -> None:
+        good = '{"prompt_id":"p1","correct":1,"finish_reason":"stop"}\n'
+        with self.assertRaisesRegex(ValueError, r"^line 3: not valid JSON \(Expecting value at column 1\)$"):
+            audit_rollouts(io.StringIO(good + "\n" + "not json\n"))
+        with self.assertRaisesRegex(ValueError, r"^line 2: duplicate JSON object key: 'correct'$"):
+            audit_rollouts(io.StringIO(good + '{"prompt_id":"p2","correct":1,"correct":0}\n'))
+        with self.assertRaisesRegex(ValueError, r"^line 2: non-standard JSON numeric constant: 'NaN'$"):
+            audit_rollouts(io.StringIO(good + '{"prompt_id":"p2","score":NaN}\n'))
+
 
 if __name__ == "__main__":
     unittest.main()

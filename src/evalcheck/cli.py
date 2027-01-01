@@ -501,10 +501,21 @@ def _cmd_stability(args: argparse.Namespace) -> int:
     return 0 if passed else 1
 
 
+def _audit_rollouts_named(name: str, stream: Any, **kwargs: Any) -> dict[str, Any]:
+    """Run `audit_rollouts`, putting the file name in front of any `line N: ...` error."""
+    try:
+        return audit_rollouts(stream, **kwargs)
+    except ValueError as exc:
+        if str(exc).startswith("line "):
+            raise ValueError(f"{'stdin' if name == '-' else name} {exc}") from exc
+        raise
+
+
 def _cmd_rollout(args: argparse.Namespace) -> int:
     src_ctx = nullcontext(sys.stdin) if args.file == "-" else open(args.file, encoding="utf-8-sig")
     with src_ctx as stream:
-        report = audit_rollouts(
+        report = _audit_rollouts_named(
+            args.file,
             stream,
             expect_k=args.expect_k,
             expected_prompts=args.expected_prompts,
@@ -877,7 +888,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
     if args.rollouts:
         with open(args.rollouts, encoding="utf-8-sig") as stream:
-            roll = audit_rollouts(
+            roll = _audit_rollouts_named(
+                args.rollouts,
                 stream,
                 expect_k=args.expect_k,
                 expected_prompts=args.expected_prompts,

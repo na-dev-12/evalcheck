@@ -202,6 +202,38 @@ class TestCLI(unittest.TestCase):
             only = _run_cli("omissions", str(p), "--group", "tag")
             self.assertEqual(only.returncode, 0, only.stderr)
 
+    def test_bad_jsonl_line_error_names_the_file_and_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "good.jsonl"
+            good.write_text('{"prompt_id":"p1","correct":1,"finish_reason":"stop"}\n', encoding="utf-8")
+            bad = Path(tmp) / "bad.jsonl"
+            bad.write_text('{"prompt_id":"p1","correct":1,"finish_reason":"stop"}\nnot json\n', encoding="utf-8")
+            want = f"evalcheck: error: {bad} line 2: not valid JSON (Expecting value at column 1)"
+
+            roll = _run_cli("rollout", str(bad))
+            self.assertEqual(roll.returncode, 2)
+            self.assertEqual(roll.stderr.strip(), want)
+
+            for pair in ((str(bad), str(good)), (str(good), str(bad))):
+                cmp_res = _run_cli("compare", *pair)
+                self.assertEqual(cmp_res.returncode, 2)
+                self.assertEqual(cmp_res.stderr.strip(), want)
+
+            results = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            results.write_text(
+                json.dumps({
+                    "model_name": "m",
+                    "group_subtasks": {"g": ["a"]},
+                    "results": {"g": {"acc,none": 0.5}, "a": {"acc,none": 0.5}},
+                    "configs": {"a": {"task": "a"}},
+                    "n-samples": {"a": {"effective": 10}},
+                }),
+                encoding="utf-8",
+            )
+            chk = _run_cli("check", str(results), "--rollouts", str(bad))
+            self.assertEqual(chk.returncode, 2)
+            self.assertEqual(chk.stderr.strip(), want)
+
 
 if __name__ == "__main__":
     unittest.main()
