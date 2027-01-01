@@ -54,6 +54,27 @@ def _write_new_file_atomic(target: Path, content: str) -> None:
             os.unlink(tmp_name)
 
 
+def _limited_summary_line(report: dict[str, Any]) -> str | None:
+    """One line for runs scored on a row limit (lm-eval `n-samples.effective < original`)."""
+    lim = report.get("limited") or {}
+    if not lim.get("tasks"):
+        return None
+    task_word = "task" if lim["tasks"] == 1 else "tasks"
+    hint = "" if lim.get("fail_on_limit") else "  (add --fail-on-limit to exit 1)"
+    return (
+        f"  limited run: {lim['tasks']:,} {task_word} scored on "
+        f"{lim['effective_rows']:,} of {lim['original_rows']:,} rows{hint}"
+    )
+
+
+def _print_limited_tasks(item: dict[str, Any], max_lines: int = 5) -> None:
+    limited = item.get("limited_tasks") or []
+    for lt in limited[:max_lines]:
+        print(f"      limited: {lt['task']} ({lt['effective_rows']:,}/{lt['original_rows']:,} rows)")
+    if len(limited) > max_lines:
+        print(f"      limited: ... and {len(limited) - max_lines:,} more tasks")
+
+
 def _cmd_omissions(args: argparse.Namespace) -> int:
     if args.limit < 1:
         raise ValueError("--limit must be >= 1")
@@ -67,6 +88,7 @@ def _cmd_omissions(args: argparse.Namespace) -> int:
         standalone=args.standalone,
         expected_tasks=args.expected_tasks,
         check_sample_roster=args.check_sample_roster,
+        fail_on_limit=args.fail_on_limit,
     )
     if args.html_out:
         write_html_report(Path(args.html_out), render_html_report("omissions", report, label=args.target))
@@ -79,6 +101,9 @@ def _cmd_omissions(args: argparse.Namespace) -> int:
             f"  checks={report['total_checks']}  ok={s['ok']}  "
             f"incomplete={s['incomplete']}  mismatch={s['mismatch']}  renamed_keys={s['renamed_keys']}"
         )
+        lim_line = _limited_summary_line(report)
+        if lim_line:
+            print(lim_line)
         display_items = [item for item in report["reports"] if args.verbose or item["status"] != "ok"]
         shown = 0
         for item in display_items:
@@ -119,6 +144,7 @@ def _cmd_omissions(args: argparse.Namespace) -> int:
                     )
                 for rc in item.get("renamed_configs", []):
                     print(f"      renamed config: {rc['task']} -> {rc['config_key']}")
+                _print_limited_tasks(item)
                 if "samples_verified" in item:
                     sv = item["samples_verified"]
                     print(
@@ -157,6 +183,7 @@ def _cmd_omissions(args: argparse.Namespace) -> int:
                     )
                 for rc in item.get("renamed_configs", []):
                     print(f"      renamed config: {rc['task']} -> {rc['config_key']}")
+                _print_limited_tasks(item)
                 if "samples_verified" in item:
                     sv = item["samples_verified"]
                     if sv["matched_repaired_mean"] is not None and sv["delta_pp"] is not None:
@@ -756,6 +783,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         standalone=args.standalone,
         expected_tasks=args.expected_tasks,
         check_sample_roster=args.check_sample_roster,
+        fail_on_limit=args.fail_on_limit,
     )
     combined: dict[str, Any] = {"omissions": om}
     gate_failures: list[str] = []
@@ -868,6 +896,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
             f"  omissions: checks={om['total_checks']}  ok={s['ok']}  "
             f"incomplete={s['incomplete']}  mismatch={s['mismatch']}"
         )
+        lim_line = _limited_summary_line(om)
+        if lim_line:
+            print(lim_line)
         if "stability" in combined:
             st = combined["stability"]
             if st.get("status") == "executed":
@@ -906,6 +937,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_om.add_argument("--samples", action="store_true", help="Verify timestamp-matched sample JSONL task-hash chains and logged metric bits")
     p_om.add_argument("--samples-dir", help="Override directory containing samples_*.jsonl files")
     p_om.add_argument("--require-predictions", action="store_true", help="Require every OLMES task to have a verified predictions.jsonl file")
+    p_om.add_argument("--fail-on-limit", action="store_true", help="Exit 1 if an lm-eval task was scored on fewer rows than it has (n-samples effective < original); by default this is only reported")
     p_om.add_argument("--limit", type=int, default=10, help="Max non-ok rows to print in text mode")
     p_om.add_argument("--verbose", action="store_true", help="Show passing checks too")
     p_om.add_argument("--html-out", help="Write a self-contained interactive HTML report to this path")
@@ -1033,6 +1065,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_chk.add_argument("--samples", action="store_true", help="Verify sample files")
         p_chk.add_argument("--samples-dir", help="Override directory containing samples_*.jsonl files")
         p_chk.add_argument("--require-predictions", action="store_true", help="Require verified OLMES predictions.jsonl files")
+        p_chk.add_argument("--fail-on-limit", action="store_true", help="Exit 1 if an lm-eval task was scored on fewer rows than it has; by default this is only reported")
         p_chk.add_argument("-k", type=int, choices=[1, 2], default=1, help="Leave-k-out depth")
         p_chk.add_argument("--weighting", choices=["equal", "effective"], default=None, help="Task weighting for directory stability (default: bind to published aggregate)")
         p_chk.add_argument("--dedupe", choices=["none", "first", "last"], default="none", help="Collapse duplicate model runs in stability check")

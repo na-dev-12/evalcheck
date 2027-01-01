@@ -147,6 +147,32 @@ class TestCLI(unittest.TestCase):
             r_pct = _run_cli("rollout", str(roll), "--max-truncation-rate", "5")
             self.assertEqual(r_pct.returncode, 2)
 
+    def test_row_limited_run_prints_a_line_and_exits_1_only_with_fail_on_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            p.write_text(
+                json.dumps({
+                    "model_name": "m",
+                    "group_subtasks": {"g": ["a", "b"]},
+                    "results": {"g": {"acc,none": 0.5}, "a": {"acc,none": 0.4}, "b": {"acc,none": 0.6}},
+                    "configs": {"a": {"task": "a"}, "b": {"task": "b"}},
+                    "n-samples": {"a": {"original": 1000, "effective": 10}, "b": {"original": 1000, "effective": 10}},
+                }),
+                encoding="utf-8",
+            )
+            res = _run_cli("omissions", str(p))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("limited run: 2 tasks scored on 20 of 2,000 rows  (add --fail-on-limit to exit 1)", res.stdout)
+
+            strict = _run_cli("omissions", str(p), "--fail-on-limit")
+            self.assertEqual(strict.returncode, 1)
+            self.assertIn("[INCOMPLETE] m | g | acc,none", strict.stdout)
+            self.assertIn("limited: a (10/1,000 rows)", strict.stdout)
+
+            chk = _run_cli("check", str(p), "--fail-on-limit", "--json")
+            self.assertEqual(chk.returncode, 1)
+            self.assertEqual(json.loads(chk.stdout)["omissions"]["limited"]["tasks"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

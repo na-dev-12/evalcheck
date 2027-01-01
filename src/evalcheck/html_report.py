@@ -1488,6 +1488,17 @@ def _render_omissions_sections(report: dict[str, Any], *, include_verdict: bool 
             "neg" if (tot_scored_tasks < tot_declared_tasks or tot_missing_tasks > 0) else "pos",
         ),
     ]
+    limited = report.get("limited") if isinstance(report.get("limited"), dict) else {}
+    limited_fails = bool(limited.get("fail_on_limit"))
+    if _safe_int(limited.get("tasks"), 0) > 0:
+        kpis.append(
+            _kpi_card(
+                "Row Limit",
+                f"{_safe_int(limited.get('tasks'), 0):,} task(s)",
+                f"Rows scored: {_safe_int(limited.get('effective_rows'), 0):,} / {_safe_int(limited.get('original_rows'), 0):,}",
+                "neg" if limited_fails else "",
+            )
+        )
     if tot_bin_checked > 0:
         kpis.append(
             _kpi_card(
@@ -1552,6 +1563,7 @@ def _render_omissions_sections(report: dict[str, Any], *, include_verdict: bool 
         r_dup_tasks = list(r.get("duplicate_tasks") or [])
         r_dup_sum = list(r.get("duplicate_summary_tasks") or [])
         r_cons_mm = list(r.get("consolidated_score_mismatches") or [])
+        r_limited = list(r.get("limited_tasks") or []) if limited_fails else []
 
         r_agg_issues = 0
         is_grouped_lme = r.get("format") == "lm-eval" and r.get("mode") != "standalone"
@@ -1625,6 +1637,7 @@ def _render_omissions_sections(report: dict[str, Any], *, include_verdict: bool 
             + len(r_dup_sum)
             + len(r_cons_mm)
             + len(le_agg_failures)
+            + len(r_limited)
         )
         search_blob = f"{r_model} {r_mode} {scope_str} {met_str} {r_status} {r.get('file', '')}"
         trs.append(
@@ -1642,6 +1655,16 @@ def _render_omissions_sections(report: dict[str, Any], *, include_verdict: bool 
 
         for m in r_missing:
             missing_rows.append({"model": r_model, **m})
+        for lt in r_limited:
+            if not isinstance(lt, dict):
+                continue
+            missing_rows.append({
+                "model": r_model,
+                "task": lt.get("task"),
+                "config_key": lt.get("config_key"),
+                "effective_rows": lt.get("effective_rows"),
+                "reason": f"limited_run ({lt.get('effective_rows')}/{lt.get('original_rows')} rows)",
+            })
         for cg in r_missing_cg:
             child_group_rows.append({
                 "model": r_model,

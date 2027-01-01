@@ -222,6 +222,20 @@ def _resolve_leaf_tasks(
     return leaves, is_nested, max_depth, dup_leaves
 
 
+def _limited_task_entry(task: str, config_key: str | None, ns_entry: Any, eff: int | None) -> dict[str, Any] | None:
+    """Describe a task scored on fewer rows than it has (`n-samples.effective < n-samples.original`).
+
+    lm-eval records `original` as the number of evaluation documents and `effective` as the
+    number actually scored, so a gap means the run used `--limit` or a sample subset.
+    """
+    if eff is None or not isinstance(ns_entry, dict):
+        return None
+    orig = ns_entry.get("original")
+    if type(orig) is not int or orig <= eff:
+        return None
+    return {"task": task, "config_key": config_key, "effective_rows": eff, "original_rows": orig}
+
+
 def _verify_lm_eval_samples(
     result_path: Path,
     config_key: str,
@@ -543,6 +557,7 @@ def _audit_lm_eval_standalone(
     renamed_configs: list[dict[str, Any]] = []
     invalid_values: list[dict[str, Any]] = []
     integer_count_mismatches: list[dict[str, Any]] = []
+    limited_tasks: list[dict[str, Any]] = []
     checked_metrics_seen: set[str] = set()
 
     # Sample verification accumulators (when --samples is enabled)
@@ -591,6 +606,9 @@ def _audit_lm_eval_standalone(
             if type(raw_eff) is int and raw_eff > 0:
                 eff = raw_eff
                 declared_rows += eff
+                limited = _limited_task_entry(task_name, cfg_key, ns_entry, eff)
+                if limited is not None:
+                    limited_tasks.append(limited)
             else:
                 reasons.append("invalid_n_samples")
 
@@ -843,6 +861,7 @@ def _audit_lm_eval_standalone(
         "renamed_configs": renamed_configs,
         "invalid_values": invalid_values,
         "integer_count_mismatches": integer_count_mismatches,
+        "limited_tasks": limited_tasks,
         "sample_roster_checked": roster_checked,
         "sample_roster_count": len(roster_keys),
         "expected_tasks_checked": expected_tasks_list is not None,
@@ -1039,6 +1058,7 @@ def audit_lm_eval_file(
             renamed_configs: list[dict[str, Any]] = []
             invalid_values: list[dict[str, Any]] = []
             integer_count_mismatches: list[dict[str, Any]] = []
+            limited_tasks: list[dict[str, Any]] = []
 
             if is_nested:
                 desc_groups: list[str] = []
@@ -1143,6 +1163,9 @@ def audit_lm_eval_file(
                 eff = n_samples[cfg_key].get("effective")
                 _need(type(eff) is int and eff > 0, f"invalid effective sample count for {cfg_key}")
                 declared_rows += eff
+                limited = _limited_task_entry(task_name, cfg_key, n_samples[cfg_key], eff)
+                if limited is not None:
+                    limited_tasks.append(limited)
 
                 slot = results.get(task_name)
                 if slot is not None and not isinstance(slot, dict):
@@ -1543,6 +1566,7 @@ def audit_lm_eval_file(
                 "renamed_configs": renamed_configs,
                 "invalid_values": invalid_values,
                 "integer_count_mismatches": integer_count_mismatches,
+                "limited_tasks": limited_tasks,
                 "sample_roster_checked": roster_keys_set is not None,
                 "expected_tasks_checked": expected_tasks_list is not None,
             }
@@ -2118,8 +2142,13 @@ def audit_path(
     expected_tasks: Sequence[str] | str | Path | None = None,
     check_sample_roster: bool = False,
     sample_roster_keys: Sequence[str] | None = None,
+    fail_on_limit: bool = False,
 ) -> dict[str, Any]:
-    """Audit a single result file or directory of runs across supported harness formats."""
+    """Audit a single result file or directory of runs across supported harness formats.
+
+    lm-eval tasks scored on fewer rows than they have (`n-samples.effective < original`) are
+    always listed under `limited`; they only fail the check when `fail_on_limit` is set.
+    """
     path = Path(path)
     if samples_dir is not None and not (check_samples or check_sample_roster):
         raise ValueError("--samples-dir requires --samples or --check-sample-roster")
@@ -2141,6 +2170,8 @@ def audit_path(
             raise ValueError(f"--expected-tasks is only supported for lm-eval artifacts, not {fmt}")
         if check_sample_roster or sample_roster_keys is not None:
             raise ValueError(f"--check-sample-roster is only supported for lm-eval artifacts, not {fmt}")
+        if fail_on_limit:
+            raise ValueError(f"--fail-on-limit is only supported for lm-eval artifacts, not {fmt}")
     if fmt != "olmes" and require_predictions:
         raise ValueError(f"--require-predictions is only supported for OLMES artifacts, not {fmt}")
 
@@ -2180,6 +2211,15 @@ def audit_path(
 
     _need(bool(reports), f"no auditable {fmt} result records found at {path}")
 
+    # One task can sit in several reports (one per group and metric); count it once per file.
+    limited_seen: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in reports:
+        r_limited = r.get("limited_tasks") or []
+        for lt in r_limited:
+            limited_seen.setdefault((str(r.get("file")), str(lt["task"])), lt)
+        if fail_on_limit and r_limited and r["status"] in ("ok", "renamed_keys"):
+            r["status"] = "incomplete"
+
     incomplete = sum(1 for r in reports if r["status"] == "incomplete")
     mismatch = sum(1 for r in reports if r["status"] == "mismatch")
     renamed_only = sum(1 for r in reports if r["status"] == "renamed_keys")
@@ -2195,6 +2235,12 @@ def audit_path(
             "incomplete": incomplete,
             "mismatch": mismatch,
             "renamed_keys": renamed_only,
+        },
+        "limited": {
+            "tasks": len(limited_seen),
+            "effective_rows": sum(lt["effective_rows"] for lt in limited_seen.values()),
+            "original_rows": sum(lt["original_rows"] for lt in limited_seen.values()),
+            "fail_on_limit": fail_on_limit,
         },
         "passed": (incomplete == 0 and mismatch == 0),
         "reports": reports,

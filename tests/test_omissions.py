@@ -272,5 +272,114 @@ class TestOmissions(unittest.TestCase):
             self.assertFalse(out["reports"][0]["all_aggregate_checks"]["acc"]["matches_equal_task"])
 
 
+def _limited_payload(original: int, effective: int) -> dict:
+    return {
+        "model_name": "demo/limited",
+        "group_subtasks": {"suite": ["t1", "t2"]},
+        "groups": {"suite": {"acc,none": 0.5}},
+        "results": {
+            "suite": {"acc,none": 0.5},
+            "t1": {"acc,none": 0.4},
+            "t2": {"acc,none": 0.6},
+        },
+        "configs": {"t1": {"task": "t1"}, "t2": {"task": "t2"}},
+        "n-samples": {
+            "t1": {"original": original, "effective": effective},
+            "t2": {"original": original, "effective": effective},
+        },
+    }
+
+
+class TestRowLimitedRuns(unittest.TestCase):
+    def test_grouped_run_with_row_limit_is_reported_and_fails_on_request(self) -> None:
+        """lm-eval --limit leaves effective < original; that must not read as a full run."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            p.write_text(json.dumps(_limited_payload(original=1000, effective=10)), encoding="utf-8")
+
+            out = audit_path(p)
+            self.assertTrue(out["passed"])
+            self.assertEqual(
+                out["limited"],
+                {"tasks": 2, "effective_rows": 20, "original_rows": 2000, "fail_on_limit": False},
+            )
+            self.assertEqual(
+                out["reports"][0]["limited_tasks"],
+                [
+                    {"task": "t1", "config_key": "t1", "effective_rows": 10, "original_rows": 1000},
+                    {"task": "t2", "config_key": "t2", "effective_rows": 10, "original_rows": 1000},
+                ],
+            )
+
+            strict = audit_path(p, fail_on_limit=True)
+            self.assertFalse(strict["passed"])
+            self.assertEqual(strict["summary"]["incomplete"], 1)
+            self.assertEqual(strict["reports"][0]["status"], "incomplete")
+            self.assertTrue(strict["limited"]["fail_on_limit"])
+
+    def test_full_run_and_missing_original_are_not_called_limited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            p.write_text(json.dumps(_limited_payload(original=10, effective=10)), encoding="utf-8")
+            full = audit_path(p, fail_on_limit=True)
+            self.assertTrue(full["passed"])
+            self.assertEqual(full["limited"]["tasks"], 0)
+            self.assertEqual(full["reports"][0]["limited_tasks"], [])
+
+            payload = _limited_payload(original=10, effective=10)
+            for entry in payload["n-samples"].values():
+                del entry["original"]
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            no_original = audit_path(p, fail_on_limit=True)
+            self.assertTrue(no_original["passed"])
+            self.assertEqual(no_original["limited"]["tasks"], 0)
+
+    def test_standalone_run_with_row_limit_and_one_task_counted_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01T00-00-00.json"
+            payload = {
+                "model_name": "demo/limited-standalone",
+                "group_subtasks": {},
+                "results": {"a": {"acc,none": 0.5, "acc_norm,none": 0.5}, "b": {"acc,none": 1.0, "acc_norm,none": 1.0}},
+                "configs": {"a": {"task": "a"}, "b": {"task": "b"}},
+                "n-samples": {"a": {"original": 500, "effective": 4}, "b": {"original": 4, "effective": 4}},
+            }
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            out = audit_path(p)
+            self.assertTrue(out["passed"])
+            self.assertEqual(out["limited"]["tasks"], 1)
+            self.assertEqual(out["limited"]["effective_rows"], 4)
+            self.assertEqual(out["limited"]["original_rows"], 500)
+            self.assertFalse(audit_path(p, fail_on_limit=True)["passed"])
+
+            # A grouped file checked on two metrics lists each limited task in two reports but counts it once.
+            g = Path(tmp) / "grouped"
+            g.mkdir()
+            gp = g / "results_2026-01-01T00-00-00.json"
+            grouped = _limited_payload(original=1000, effective=10)
+            for key in ("suite", "t1", "t2"):
+                grouped["results"][key]["acc_norm,none"] = grouped["results"][key]["acc,none"]
+            grouped["groups"]["suite"]["acc_norm,none"] = 0.5
+            gp.write_text(json.dumps(grouped), encoding="utf-8")
+            two = audit_path(gp)
+            self.assertEqual(two["total_checks"], 2)
+            self.assertEqual(two["limited"]["tasks"], 2)
+            self.assertEqual(two["limited"]["original_rows"], 2000)
+
+    def test_fail_on_limit_is_rejected_for_other_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "results_2026-01-01.json"
+            p.write_text(
+                json.dumps({
+                    "config_general": {"model_name": "demo/le-model"},
+                    "config_tasks": {"mmlu:algebra": {}},
+                    "results": {"mmlu:algebra": {"acc": 0.8}, "all": {"acc": 0.8}},
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "--fail-on-limit is only supported for lm-eval"):
+                audit_path(p, fail_on_limit=True)
+
+
 if __name__ == "__main__":
     unittest.main()
